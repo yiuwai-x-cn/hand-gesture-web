@@ -3,155 +3,65 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>KINETIC // LAB — 手势识别交互实验室</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com" />
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-    <link
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Orbitron:wght@500;700;800&family=Space+Grotesk:wght@400;500;600;700&display=swap"
-      rel="stylesheet"
-    />
+    <meta name="theme-color" content="#08121c" />
+    <meta name="description" content="KINETIC LAB：用一只手指唤醒反应堆，让双掌决定星桥的形状。无需摄像头也可体验的实时手势实验室。" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230a1622'/%3E%3Cpath d='M8 23V9h16v4H13v2h9v4h-9v4z' fill='%239aecd6'/%3E%3C/svg%3E" />
+    <title>KINETIC // LAB — 手势交互实验室</title>
   </head>
   <body>
-    <div id="app" class="hud-root">
-      <!-- Tactical sci-fi grid & scanline ambiance -->
+    <template id="ui">
+<div id="app" class="hud-root">
+      <div class="hud-aurora" aria-hidden="true"></div>
       <div class="hud-grid-bg" aria-hidden="true"></div>
-      <div class="hud-vignette" aria-hidden="true"></div>
-
-      <!-- Mirrored webcam video feed (switches between hidden / pip / ar-backdrop) -->
-      <div id="camera-frame" class="camera-frame mode-hidden">
-        <video id="webcam-video" playsinline muted autoplay></video>
-        <div class="camera-frame-tag">
-          <span class="rec-dot"></span>
-          <span>OPTICAL SENSOR // MIRRORED</span>
-        </div>
-      </div>
-
-      <!-- Active experiment viewport -->
-      <main id="experiment-stage" class="experiment-stage"></main>
-
-      <!-- Full-screen holographic hand skeleton overlay -->
-      <canvas id="skeleton-canvas" class="skeleton-canvas"></canvas>
-
-      <!-- Top HUD Command Bar -->
+      <div id="camera-frame" class="camera-frame mode-hidden" aria-hidden="true"><video id="webcam-video" playsinline muted autoplay></video></div>
+      <main id="experiment-stage" class="experiment-stage" aria-label="当前实验"></main>
+      <canvas id="skeleton-canvas" class="skeleton-canvas" aria-hidden="true"></canvas>
       <header class="hud-topbar" data-hud-control="true">
-        <div class="hud-brand">
-          <div class="brand-emblem">
-            <span class="emblem-core"></span>
-          </div>
-          <div class="brand-text">
-            <div class="brand-title">KINETIC<span>//</span>LAB</div>
-            <div class="brand-sub">NEURAL HAND-GESTURE INTERFACE v1.0</div>
-          </div>
-          <div id="status-pill" class="status-pill status-ready">
-            <span class="status-led"></span>
-            <span id="status-label">SIMULATOR</span>
-          </div>
-        </div>
-
-        <nav id="module-tabs" class="module-tabs" aria-label="实验模块切换"></nav>
-
+        <a class="hud-brand" href="#experiment-stage" aria-label="KINETIC LAB 手势实验室" title="KINETIC // LAB">
+          <span class="brand-emblem" aria-hidden="true"><i></i></span>
+          <span class="brand-text"><strong>KINETIC<span>//</span>LAB</strong><span>EXPLORATION SERIES / 01</span></span>
+        </a>
+        <nav id="module-tabs" class="module-tabs" aria-label="选择实验室"></nav>
         <div class="hud-actions">
-          <button id="btn-camera" class="hud-btn hud-btn-primary" type="button">
-            <span class="btn-dot"></span>
-            <span id="btn-camera-text">启动摄像头</span>
-          </button>
-          <button id="btn-sim-dual" class="hud-btn" type="button" title="切换单手极速 / 双手追踪模式">
-            模式: 单手极速
-          </button>
-          <button id="btn-cam-view" class="hud-btn" type="button" title="切换摄像头视图：画中画 / AR背景 / 隐藏">
-            视图: 画中画
-          </button>
-          <button id="btn-skeleton" class="hud-btn active" type="button" title="显示或隐藏霓虹手部骨骼">
-            骨骼: 开
-          </button>
-          <button id="btn-sound" class="hud-btn active" type="button" title="开启或关闭科幻交互音效">
-            音效: 开
-          </button>
-          <button id="btn-hud-toggle" class="hud-btn" type="button" title="展开或折叠遥测面板">
-            遥测
-          </button>
+          <span class="status-pill status-ready" role="status" aria-label="当前设备状态"><i class="status-led"></i><span id="status-label">模拟器</span></span>
+          <button id="btn-camera" class="hud-btn hud-btn-primary" type="button" title="用本地模型识别摄像头里的手；图像不会上传">启动摄像头</button>
+          <button data-action="sim-dual" class="hud-btn" type="button" aria-pressed="false" title="切换单／双手追踪，仅开放使用所需的手势">模拟:单手</button>
+          <button data-action="view" class="hud-btn" type="button" title="切换镜像视频的显示方式">视图:画中画</button>
+          <button data-action="hand-shape" class="hud-btn active" type="button" aria-pressed="true" title="手势粒子与指节连接显示">手形:开</button>
+          <button data-action="sound" class="hud-btn active" type="button" aria-pressed="true" title="本地合成的交互音，按需启动">音效:开</button>
+          <button data-action="telemetry" class="hud-btn active" type="button" aria-expanded="true" title="展开或收起遥测面板">遥测</button>
+          <button data-action="help" class="hud-btn" type="button" aria-expanded="false" title="每个操作的条件、退出与撤销">手势帮助</button>
         </div>
       </header>
-
-      <!-- Left Telemetry & Gesture Guide Panel -->
-      <aside id="telemetry-panel" class="telemetry-panel" data-hud-control="true">
-        <section class="panel-block">
-          <div class="panel-header">
-            <span class="panel-code">SYS // TELEMETRY</span>
-            <span id="telem-fps" class="panel-badge">60 FPS</span>
-          </div>
-          <div class="telem-grid">
-            <div class="telem-cell">
-              <span class="telem-key">手部目标</span>
-              <span id="telem-hands" class="telem-val">0</span>
-            </div>
-            <div class="telem-cell">
-              <span class="telem-key">推理耗时</span>
-              <span id="telem-latency" class="telem-val">0.0 ms</span>
-            </div>
-            <div class="telem-cell">
-              <span class="telem-key">主手坐标</span>
-              <span id="telem-coords" class="telem-val">---, ---</span>
-            </div>
-            <div class="telem-cell">
-              <span class="telem-key">输入源</span>
-              <span id="telem-source" class="telem-val">SIM</span>
-            </div>
-          </div>
+      <aside id="telemetry-panel" class="telemetry-panel" data-hud-control="true" aria-label="追踪状态">
+        <section class="panel-current">
+          <div class="panel-header"><span class="eyebrow">HANDS / NOW</span><span class="panel-badge">本地追踪</span></div>
+          <div class="gesture-readout" id="gesture-readout" data-state="idle" aria-live="polite"><span id="gesture-code" class="gesture-code">READY</span><span id="gesture-label" class="gesture-label">移动鼠标或使用上方按钮</span></div>
+          <div class="meter-row"><span>捏合</span><div class="meter-track"><div id="meter-pinch" class="meter-fill"></div></div><span id="meter-pinch-val" class="meter-val">0%</span></div>
+          <div class="meter-row"><span>舒展</span><div class="meter-track"><div id="meter-open" class="meter-fill meter-cyan"></div></div><span id="meter-open-val" class="meter-val">0%</span></div>
+          <details class="telemetry-details"><summary>追踪数据</summary><div class="telem-grid">
+            <div class="telem-cell"><span>手部目标 / 识别</span><strong id="telem-hands">0</strong><span class="telem-key"><span id="mode-label">虚拟手势</span> · <span id="telem-fps">60 / 60 Hz</span></span></div>
+            <div class="telem-cell"><span>模型推理耗时</span><strong id="telem-latency">0.0 ms</strong><span class="telem-key"><span id="telem-source">SIM</span></span></div>
+            <div class="telem-cell"><span>掌心位置</span><strong id="telem-coords">—</strong><span class="telem-key">归一化屏幕坐标</span></div>
+            <div class="telem-cell"><span>正在追踪</span><strong id="gesture-conf">等待追踪</strong><span class="telem-key">非识别准确率</span></div>
+          </div></details>
         </section>
-
-        <section class="panel-block">
-          <div class="panel-header">
-            <span class="panel-code">GESTURE // STATE</span>
-            <span id="gesture-conf" class="panel-badge">--%</span>
-          </div>
-          <div id="gesture-readout" class="gesture-readout">
-            <span id="gesture-code" class="gesture-code">STANDBY</span>
-            <span id="gesture-label" class="gesture-label">等待手势输入</span>
-          </div>
-          <div class="meter-row">
-            <span class="meter-label">捏合强度</span>
-            <div class="meter-track"><div id="meter-pinch" class="meter-fill meter-green"></div></div>
-            <span id="meter-pinch-val" class="meter-val">0%</span>
-          </div>
-          <div class="meter-row">
-            <span class="meter-label">张开程度</span>
-            <div class="meter-track"><div id="meter-open" class="meter-fill meter-cyan"></div></div>
-            <span id="meter-open-val" class="meter-val">0%</span>
-          </div>
-        </section>
-
-        <section class="panel-block">
-          <div class="panel-header">
-            <span id="mod-telem-title" class="panel-code">MOD // METRICS</span>
-          </div>
+        <section class="panel-result">
+          <div class="panel-header"><span id="mod-telem-title" class="eyebrow">MOD / RESULT</span></div>
           <div id="mod-telem-list" class="mod-telem-list"></div>
         </section>
-
-        <section class="panel-block">
-          <div class="panel-header">
-            <span class="panel-code">CONTROL // GUIDE</span>
-          </div>
-          <ul id="gesture-guide-list" class="guide-list"></ul>
-        </section>
       </aside>
-
-      <!-- Bottom status notification toast -->
-      <div id="hud-toast" class="hud-toast" data-hud-control="true">
-        <span class="toast-indicator"></span>
-        <span id="hud-toast-text">正在初始化手势神经引擎...</span>
-      </div>
-
-      <!-- Simulator quick keyboard hint pill -->
-      <div id="sim-hint-bar" class="sim-hint-bar" data-hud-control="true">
-        <span class="sim-chip"><b>移动</b> 悬停</span>
-        <span class="sim-chip"><b>左键按住</b> 捏合</span>
-        <span class="sim-chip"><b>F / 空格</b> 握拳</span>
-        <span class="sim-chip"><b>右键 / P</b> 食指</span>
-        <span class="sim-chip"><b>V</b> 剪刀手</span>
-        <span class="sim-chip"><b>2</b> 双手镜像</span>
-      </div>
+      <div id="hud-toast" class="hud-toast" data-hud-control="true" role="status" aria-live="polite"><span class="toast-indicator" aria-hidden="true"></span><span id="hud-toast-text"></span></div>
+      <div class="sim-hint-bar" data-hud-control="true" aria-label="虚拟手势速查"><kbd>左键</kbd>捏合<span class="sim-sep">/</span><span class="single-tip"><kbd>F</kbd>握拳</span><span class="dual-tip"><kbd>Shift</kbd>左掌捏合 <span class="sim-sep">/</span><kbd>V</kbd>剪刀手</span><span><kbd>2</kbd>双手</span></div>
+      <aside id="guide-panel" class="guide-panel hidden" data-hud-control="true" aria-label="手势帮助">
+        <div class="panel-header"><span class="eyebrow">FIELD NOTES / HELP</span><button type="button" class="guide-close" aria-label="关闭手势帮助">×</button></div>
+        <h2>先做一件事，再发现第二种手法。</h2><p class="guide-intro">手指先到位，再捏合或握拳。手掌翻离是退出，不必担心摄像头突然看不见你。</p>
+        <ul id="gesture-guide-list" class="guide-list"></ul>
+        <div class="guide-try"><span class="eyebrow">NOW / 当前目标</span><p id="current-operation"></p><p id="gesture-guide-note" class="guide-note"></p></div>
+        <p class="guide-privacy">在你的设备本地识别，音效本地合成。未上传摄像头画面，不提供手势云服务。</p>
+      </aside>
     </div>
-    <script type="module" src="/src/main.ts"></script>
+</template>
+<script type="module" src="/src/main.ts"></script>
   </body>
 </html>
