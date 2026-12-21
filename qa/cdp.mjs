@@ -34,7 +34,7 @@ export async function launchPage(endpoint = PREVIEW_URL, target = CDP_URL) {
   let loaded = false;
   for (let i = 0; i < 200; i++) {
     const r = await send('Runtime.evaluate', { expression: 'JSON.stringify({href:location.href,ready:document.readyState,mount:!!document.querySelector(".air-stage"),fps:document.getElementById("telem-fps")?.textContent})', returnByValue: true });
-    try { const pageState = JSON.parse(r.result.value); if (pageState.href.startsWith(endpoint) && pageState.ready === 'complete' && pageState.mount) { loaded = true; break; } } catch {}
+    try { const pageState = JSON.parse(r.result.value); if (pageState.href === endpoint && pageState.ready === 'complete' && pageState.mount) { loaded = true; break; } } catch {}
     await pause(55);
   }
   if (!loaded) { console.log('Runtime issues:', errors); throw new Error('Preview did not finish mounting: ' + JSON.stringify(await js('({href:location.href,ready:document.readyState})'))); }
