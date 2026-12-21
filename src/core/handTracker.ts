@@ -407,34 +407,25 @@ export class HandTracker {
     return this.landmarker;
   }
 
-  public async startCamera(_token?: number): Promise<boolean> {
+  public async startCamera(token = ++this.cameraGeneration): Promise<boolean> {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this.setStatus('error', '当前浏览器环境不支持摄像头 API，已保留模拟模式。');
       return false;
     }
 
-    // Own the cancellation token internally so repeated clicks / simulator toggles
-    // can never desync from the shell's separate UI token.
-    const generation = ++this.cameraGeneration;
+    const generation = token;
     try {
       this.setStatus('loading', '正在请求摄像头权限...');
-      // Use 640x360 @ 60fps ideal: MediaPipe downscales internally anyway, so lower capture res is 4x faster with identical accuracy.
-      // Only `ideal` constraints — a `min` frameRate throws OverconstrainedError on cameras that cap at 30fps.
-      // A timeout keeps the UI from hanging forever when the permission prompt is ignored or the device is busy.
-      const stream = await Promise.race([
-        navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 640 },
-            height: { ideal: 360 },
-            frameRate: { ideal: 60 },
-            facingMode: 'user',
-          },
-          audio: false,
-        }),
-        new Promise<never>((_, reject) =>
-          setTimeout(() => reject(new Error('摄像头请求超时，请检查权限或设备是否被占用。')), 12000)
-        ),
-      ]);
+      // Use 640x360 @ 60fps ideal: MediaPipe downscales internally anyway, so lower capture res is 4x faster with identical accuracy
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          width: { ideal: 640 },
+          height: { ideal: 360 },
+          frameRate: { ideal: 60, min: 24 },
+          facingMode: 'user',
+        },
+        audio: false,
+      });
 
       if (generation !== this.cameraGeneration) {
         stream.getTracks().forEach(t => t.stop());
