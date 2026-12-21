@@ -1,6 +1,5 @@
 node_modules/
 dist/
-.workbuddy/
 .vscode/
 .idea/
 *.local
