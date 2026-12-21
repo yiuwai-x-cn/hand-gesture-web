@@ -460,7 +460,7 @@ export class ParticleFieldModule implements ExperimentModule {
       const pointX = Number(curls[1]), pointY = Number(curls[2]), pointZ = Number(curls[3]), pointW = Number(curls[4]);
       const palmFlex = 1 - (pointX + pointY + pointZ + pointW) / 4;
       const renderedPoint = this.pointer(h); const pointScreenX = Number(renderedPoint.x);
-      const pcw = Number(w), pch = Number(h), palmX = Number(h.palmCenter.x) * pcw, palmY = Number(h.palmCenter.y) * pch;
+      const pcw = Number(w), pch = Number(this.height), palmX = Number(h.palmCenter.x) * pcw, palmY = Number(h.palmCenter.y) * pch;
       const palmHue = linked && h.gesture === 'OPEN_PALM' ? '#8fffe1' : s.char === 'active' ? (h.gesture === 'FIST' ? '#ffa38e' : '#a0ffdf') : '#7adce8';
       const palmState: PalmAnchor['state'] = linked && h.gesture === 'OPEN_PALM' ? 'engaged' : s.char === 'active' ? 'engaged' : this.pair.current.state === 'ready' && h.gesture === 'OPEN_PALM' ? 'ready' : 'idle';
       const renderedPalm: PalmAnchor = { x: palmX, y: palmY, radius: Math.max(21, Math.min(58, pcw * .037)), flexibility: Math.max(.28, palmFlex), color: palmHue, state: palmState, gesture: h.gesture };
