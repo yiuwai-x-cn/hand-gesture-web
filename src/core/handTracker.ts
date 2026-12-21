@@ -164,6 +164,8 @@ function buildSimulatedLandmarks(anchor: Vec2, pose: SimPose, flipX = false): Ve
 export class HandTracker {
   private video: HTMLVideoElement;
   private landmarker: HandLandmarker | null = null;
+  /** Single in-flight loader so prewarm and startCamera never load the model twice. */
+  private modelPromise: Promise<HandLandmarker> | null = null;
   private stream: MediaStream | null = null;
   private classifier = new GestureClassifier();
   private callbacks: TrackerCallbacks;
@@ -266,6 +268,22 @@ export class HandTracker {
     window.addEventListener('keydown', this.boundKeyDown);
     window.addEventListener('keyup', this.boundKeyUp);
     window.addEventListener('contextmenu', this.boundContextMenu);
+    this.prewarmModel();
+  }
+
+  /**
+   * Load the local WASM + model in the background while the user is still in simulator mode,
+   * so clicking "start camera" only has to ask for permission. Failure here is silent and
+   * retried by startCamera; it must never surface an error to the user.
+   */
+  private prewarmModel(): void {
+    const run = () => { void this.ensureModelLoaded().catch(() => { /* retry on demand */ }); };
+    const idle = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback;
+    if (typeof idle === 'function') {
+      idle(run, { timeout: 2000 });
+    } else {
+      window.setTimeout(run, 1200);
+    }
   }
 
   public getSource(): TrackerSource {
@@ -316,58 +334,45 @@ export class HandTracker {
     this.setStatus('ready', '虚拟手势模拟器已就绪（移动鼠标控制，左键捏合，F/空格握拳，V剪刀手，2双手机模式）');
   }
 
-  private async ensureModelLoaded(): Promise<HandLandmarker> {
-    if (this.landmarker) return this.landmarker;
+  private ensureModelLoaded(): Promise<HandLandmarker> {
+    if (this.landmarker) return Promise.resolve(this.landmarker);
+    if (this.modelPromise) return this.modelPromise;
+    this.modelPromise = this.loadModel().finally(() => { this.modelPromise = null; });
+    return this.modelPromise;
+  }
 
-    this.setStatus('loading', '正在加载 MediaPipe 手部追踪神经引擎...');
+  private async loadModel(): Promise<HandLandmarker> {
+    // WASM init and model probing are independent — start both at once instead of waiting serially.
+    // Local files ship with the app; fall back to CDN only if the local assets are missing.
+    const visionPromise = FilesetResolver.forVisionTasks(LOCAL_WASM_PATH)
+      .catch(() => FilesetResolver.forVisionTasks(CDN_WASM_PATH));
+    const modelUrlPromise = fetch(LOCAL_MODEL_PATH, { method: 'HEAD' })
+      .then(res => (res.ok ? LOCAL_MODEL_PATH : CDN_MODEL_PATH))
+      .catch(() => CDN_MODEL_PATH);
 
-    let vision;
-    try {
-      vision = await FilesetResolver.forVisionTasks(LOCAL_WASM_PATH);
-    } catch {
-      vision = await FilesetResolver.forVisionTasks(CDN_WASM_PATH);
-    }
+    const [vision, modelUrl] = await Promise.all([visionPromise, modelUrlPromise]);
 
-    // Prefer local model if available (faster & offline-capable)
-    let modelUrl = CDN_MODEL_PATH;
-    try {
-      const head = await fetch(LOCAL_MODEL_PATH, { method: 'HEAD' });
-      if (head.ok) {
-        modelUrl = LOCAL_MODEL_PATH;
-      }
-    } catch {
-      modelUrl = CDN_MODEL_PATH;
-    }
-
-    // Try GPU first, gracefully fall back to CPU delegate
+    const options = {
+      runningMode: 'VIDEO' as const,
+      numHands: this.maxHands,
+      minHandDetectionConfidence: 0.45,
+      minHandPresenceConfidence: 0.45,
+      minTrackingConfidence: 0.35,
+    };
+    // Try GPU first, gracefully fall back to CPU delegate.
     try {
       this.landmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: modelUrl,
-          delegate: 'GPU',
-        },
-        runningMode: 'VIDEO',
-        numHands: this.maxHands,
-        minHandDetectionConfidence: 0.45,
-        minHandPresenceConfidence: 0.45,
-        minTrackingConfidence: 0.35,
+        baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
+        ...options,
       });
       this.activeDelegate = 'GPU';
     } catch {
       this.landmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: {
-          modelAssetPath: modelUrl,
-          delegate: 'CPU',
-        },
-        runningMode: 'VIDEO',
-        numHands: this.maxHands,
-        minHandDetectionConfidence: 0.45,
-        minHandPresenceConfidence: 0.45,
-        minTrackingConfidence: 0.35,
+        baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
+        ...options,
       });
       this.activeDelegate = 'CPU';
     }
-
     return this.landmarker;
   }
 
@@ -379,22 +384,35 @@ export class HandTracker {
 
     try {
       this.setStatus('loading', '正在请求摄像头权限...');
-      // Use 640x360 @ 60fps ideal: MediaPipe downscales internally anyway, so lower capture res is 4x faster with identical accuracy
-      const stream = await navigator.mediaDevices.getUserMedia({
+      // Only `ideal` constraints — a `min` frameRate throws OverconstrainedError on cameras capped below it.
+      // Ask for permission and finish model loading in parallel (the model is usually prewarmed already).
+      const streamPromise = navigator.mediaDevices.getUserMedia({
         video: {
           width: { ideal: 640 },
           height: { ideal: 360 },
-          frameRate: { ideal: 60, min: 24 },
+          frameRate: { ideal: 60 },
           facingMode: 'user',
         },
         audio: false,
       });
-
+      // If the timeout/model load fails, a late stream must not be left running with the camera LED on.
+      void streamPromise.catch(() => {}).then(s => { if (s && s !== this.stream) s.getTracks().forEach(t => t.stop()); });
+      let timer = 0;
+      const timeout = new Promise<never>((_, reject) => {
+        timer = window.setTimeout(() => reject(new Error('摄像头请求超时，请检查权限或设备是否被占用。')), 12000);
+      });
+      let stream: MediaStream;
+      try {
+        [stream] = await Promise.race([
+          Promise.all([streamPromise, this.ensureModelLoaded()]),
+          timeout,
+        ]);
+      } finally {
+        window.clearTimeout(timer);
+      }
       this.stream = stream;
       this.video.srcObject = stream;
       await this.video.play();
-
-      await this.ensureModelLoaded();
 
       this.source = 'camera';
       this.lastVideoTime = -1;
