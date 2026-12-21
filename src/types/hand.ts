@@ -70,7 +70,6 @@ export const GESTURE_META: Record<GestureType, GestureInfo> = {
 
 export interface TrackedHand {
   id: number;
-  trackingId: number;
   handedness: 'Left' | 'Right';
   score: number;
   landmarks: Vec3[];
@@ -79,10 +78,6 @@ export interface TrackedHand {
   indexTip: Vec2;
   thumbTip: Vec2;
   velocity: Vec2;
-  /** Normalised palm motion; pixel gestures use cursor instead. */
-  palmVelocity: Vec2;
-  /** Scaled hand pose: four fingers + thumb curl. */
-  fingerCurls: [number, number, number, number, number];
   gesture: GestureType;
   gestureConfidence: number;
   isPinching: boolean;
@@ -101,12 +96,9 @@ export interface HandFrame {
   timestamp: number;
   dt: number;
   hands: TrackedHand[];
-  /** Other modules receive held tracking IDs on unchanged video frames. */
-  held: TrackedHand[];
   dualHandDistance: number | null;
   dualHandMidpoint: Vec2 | null;
   fps: number;
-  inferenceFps: number;
   inferenceMs: number;
   source: TrackerSource;
   status: TrackerStatus;
@@ -115,12 +107,6 @@ export interface HandFrame {
 export interface GestureGuideItem {
   gesture: string;
   action: string;
-}
-
-export interface StageNotice {
-  title: string;
-  detail: string;
-  tone?: 'info' | 'success' | 'warn';
 }
 
 export interface TelemetryItem {
@@ -136,16 +122,7 @@ export interface ExperimentModule {
   mount(container: HTMLElement): void;
   unmount(): void;
   update(frame: HandFrame): void;
-  /** Acknowledge a real user commit, after resolving active holds. */
-  resetGesture?(): void;
-  /** Draw only for tracked palms present in this frame; stale IDs stay hidden. */
-  inspectPalm?(trackingId: number): unknown;
-  inspectHand?(trackingId: number): { color: string; state: 'idle' | 'ready' | 'engaged' | 'denied'; action: string };
-  describeContext?(): string;
-  onCanvasBackdrop?(visible: boolean): void;
   resize(width: number, height: number): void;
   getGuide(): GestureGuideItem[];
   getTelemetry(): TelemetryItem[];
-  getCurrentLine?(): string;
-  getNotice?(): StageNotice | null;
 }

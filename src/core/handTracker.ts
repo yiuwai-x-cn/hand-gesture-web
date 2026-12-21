@@ -16,9 +16,6 @@ type SimPose = 'OPEN_PALM' | 'PINCH' | 'FIST' | 'POINT' | 'VICTORY' | 'THUMB_UP'
 export interface TrackerCallbacks {
   onStatusChange?: (status: TrackerStatus, message: string) => void;
   onSourceChange?: (source: TrackerSource) => void;
-  onStatus?: (status: TrackerStatus, message: string) => void;
-  onSource?: (source: TrackerSource) => void;
-  onError?: (reason: string) => void;
 }
 
 /**
@@ -176,30 +173,18 @@ export class HandTracker {
   private activeDelegate: 'GPU' | 'CPU' | 'SIM' = 'SIM';
   private maxHands: 1 | 2 = 1;
   private lastVideoTime = -1;
-  private held = false;
+  private cachedCameraHands: TrackedHand[] = [];
   private lastFrameTime = performance.now();
-  private fpsWindowStart = 0;
-  private fpsWindowFrames = 0;
-  private inferenceFps = 0;
+  private fpsSmoothed = 60;
   private inferenceMsSmoothed = 0;
-  private cameraGeneration = 0;
 
   // Simulator state
   private simPointer: Vec2 = { x: 0.5, y: 0.5 };
   private simMouseDown = false;
   private simRightDown = false;
   private simKeyPose: SimPose | null = null;
-  private simLeftPose: SimPose | null = null;
   private simDualHand = false;
   private simActive = false;
-
-  private getSimLeftAnchor(rightKey: string): Vec2 {
-    const right = this.classifier.lookup(Number(rightKey));
-    const px = right ? right.palm.x - Math.max(0.26, right.palm.x - this.simPointer.x) : Math.max(0.12, Math.min(0.88, 1 - this.simPointer.x));
-    // Actual thumbs face each other. Positive offset reverses the mirrored hand's horizontal anchor.
-    const x = Math.max(0.045, Math.min(0.955, 1 - px - 0.03));
-    return { x, y: Math.max(0.09, Math.min(0.88, this.simPointer.y)) };
-  }
 
   private boundPointerMove: (e: PointerEvent) => void;
   private boundPointerDown: (e: PointerEvent) => void;
@@ -260,18 +245,6 @@ export class HandTracker {
         this.simKeyPose = 'THUMB_UP';
       } else if (key === '2' && !e.repeat) {
         this.simDualHand = !this.simDualHand;
-      } else if (e.code === 'ShiftLeft' || e.code === 'ShiftRight') {
-        this.simLeftPose = 'PINCH';
-        if (!e.repeat && this.simDualHand) {
-          const right = this.classifier.recognize(buildSimulatedLandmarks(this.simPointer, 'OPEN_PALM'), performance.now(), this.lastVideoTime + 1);
-          const leftAnchor = this.getSimLeftAnchor(String(right));
-          const left = this.classifier.recognize(buildSimulatedLandmarks(leftAnchor, 'PINCH', true), performance.now(), this.lastVideoTime + 1);
-          this.classifier.setPinch(String(right), false);
-          this.classifier.setPinch(String(left), true);
-        }
-      } else if (key === 'w' && e.repeat) {
-        // Key repeat is not a new travel command; release must have been observed first.
-        return;
       }
     };
 
@@ -285,7 +258,6 @@ export class HandTracker {
       ) {
         this.simKeyPose = null;
       }
-      if ((e.code === 'ShiftLeft' || e.code === 'ShiftRight') && this.simLeftPose === 'PINCH') this.simLeftPose = null;
     };
 
     window.addEventListener('pointermove', this.boundPointerMove);
@@ -314,11 +286,11 @@ export class HandTracker {
 
   public async setMaxHands(count: 1 | 2): Promise<void> {
     if (this.maxHands === count) return;
+    this.maxHands = count;
     if (this.landmarker) {
       await this.landmarker.setOptions({ numHands: count });
+      this.classifier.reset();
     }
-    this.classifier.clearHeld();
-    this.maxHands = count;
   }
 
   public isDualSimEnabled(): boolean {
@@ -333,22 +305,14 @@ export class HandTracker {
   private setStatus(status: TrackerStatus, message: string): void {
     this.status = status;
     this.callbacks.onStatusChange?.(status, message);
-    this.callbacks.onStatus?.(status, message);
   }
 
   public enableSimulator(): void {
-    this.cameraGeneration++;
     this.stopCameraStream();
     this.source = 'simulator';
     this.simActive = true;
-    this.simMouseDown = false;
-    this.simRightDown = false;
-    this.simKeyPose = null;
-    this.simLeftPose = null;
-    this.held = false;
     this.classifier.reset();
     this.callbacks.onSourceChange?.('simulator');
-    this.callbacks.onSource?.('simulator');
     this.setStatus('ready', '虚拟手势模拟器已就绪（移动鼠标控制，左键捏合，F/空格握拳，V剪刀手，2双手机模式）');
   }
 
@@ -407,13 +371,12 @@ export class HandTracker {
     return this.landmarker;
   }
 
-  public async startCamera(token = ++this.cameraGeneration): Promise<boolean> {
+  public async startCamera(): Promise<boolean> {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
       this.setStatus('error', '当前浏览器环境不支持摄像头 API，已保留模拟模式。');
       return false;
     }
 
-    const generation = token;
     try {
       this.setStatus('loading', '正在请求摄像头权限...');
       // Use 640x360 @ 60fps ideal: MediaPipe downscales internally anyway, so lower capture res is 4x faster with identical accuracy
@@ -427,26 +390,17 @@ export class HandTracker {
         audio: false,
       });
 
-      if (generation !== this.cameraGeneration) {
-        stream.getTracks().forEach(t => t.stop());
-        return false;
-      }
       this.stream = stream;
       this.video.srcObject = stream;
       await this.video.play();
 
       await this.ensureModelLoaded();
-      if (generation !== this.cameraGeneration) {
-        this.stopCameraStream();
-        return false;
-      }
 
       this.source = 'camera';
       this.lastVideoTime = -1;
-      this.held = false;
+      this.cachedCameraHands = [];
       this.classifier.reset();
       this.callbacks.onSourceChange?.('camera');
-      this.callbacks.onSource?.('camera');
       const modeHint = this.maxHands === 1 ? '单手极速' : '双手追踪';
       this.setStatus(
         'ready',
@@ -454,7 +408,6 @@ export class HandTracker {
       );
       return true;
     } catch (err) {
-      if (generation !== this.cameraGeneration) return false;
       this.stopCameraStream();
       const message =
         err instanceof Error
@@ -465,15 +418,11 @@ export class HandTracker {
               : `摄像头启动失败：${err.message}`
           : '摄像头初始化失败。';
       this.setStatus('error', message);
-      this.callbacks.onSourceChange?.('simulator');
-      this.callbacks.onSource?.('simulator');
-      this.callbacks.onError?.(message);
       return false;
     }
   }
 
   public stopCameraStream(): void {
-    this.cameraGeneration++;
     if (this.stream) {
       this.stream.getTracks().forEach((t) => t.stop());
       this.stream = null;
@@ -486,28 +435,21 @@ export class HandTracker {
   public sampleFrame(now: number): HandFrame {
     const dt = Math.min(0.1, Math.max(0.001, (now - this.lastFrameTime) / 1000));
     this.lastFrameTime = now;
+    const instantFps = 1 / dt;
+    this.fpsSmoothed = this.fpsSmoothed * 0.9 + instantFps * 0.1;
 
     const hands: TrackedHand[] = [];
-    this.classifier.expire(now);
 
     if (this.source === 'camera' && this.landmarker && this.video.readyState >= 2) {
       const videoTime = this.video.currentTime;
-      if (videoTime !== this.lastVideoTime && !this.video.seeking) {
+      if (videoTime !== this.lastVideoTime) {
         this.lastVideoTime = videoTime;
-        if (this.fpsWindowStart === 0) this.fpsWindowStart = now;
-        this.fpsWindowFrames++;
-        if (now - this.fpsWindowStart >= 650) {
-          this.inferenceFps = this.fpsWindowFrames * 1000 / (now - this.fpsWindowStart);
-          this.fpsWindowStart = now;
-          this.fpsWindowFrames = 0;
-        }
         const t0 = performance.now();
         const result = this.landmarker.detectForVideo(this.video, now);
         const elapsed = performance.now() - t0;
         this.inferenceMsSmoothed = this.inferenceMsSmoothed * 0.85 + elapsed * 0.15;
 
         const detected: TrackedHand[] = [];
-        const usedKeys = new Set<number>();
         if (result.landmarks && result.landmarks.length > 0) {
           for (let i = 0; i < result.landmarks.length; i++) {
             const rawLm = result.landmarks[i];
@@ -515,23 +457,30 @@ export class HandTracker {
             // Because we mirror the webcam horizontally, MediaPipe's Left/Right label corresponds naturally
             const rawLabel = handednessCat?.categoryName === 'Left' ? 'Right' : 'Left';
             const score = handednessCat?.score ?? 0.95;
+
             const mirrored: Vec3[] = rawLm.map((p) => ({
               x: 1 - p.x,
               y: p.y,
               z: p.z,
             }));
-            let key = this.classifier.recognize(mirrored, now, videoTime);
-            if (usedKeys.has(key)) key = this.classifier.recognize(mirrored, now, Infinity);
-            usedKeys.add(key);
-            detected.push(this.classifier.processHand(mirrored, rawLabel, score, i, now, videoTime, key));
+
+            detected.push(this.classifier.processHand(mirrored, rawLabel, score, i, now));
           }
         }
+        this.cachedCameraHands = detected;
         hands.push(...detected);
-        this.held = true;
+      } else {
+        // Hold latest tracked pose between 30fps camera frames without re-firing edge events
+        for (const h of this.cachedCameraHands) {
+          hands.push({
+            ...h,
+            pinchJustStarted: false,
+            pinchJustEnded: false,
+          });
+        }
       }
     } else if (this.source === 'simulator' && this.simActive) {
       this.inferenceMsSmoothed = this.inferenceMsSmoothed * 0.9 + 0.4 * 0.1;
-      const videoTime = now;
       const pose: SimPose = this.simMouseDown
         ? 'PINCH'
         : this.simRightDown
@@ -539,24 +488,17 @@ export class HandTracker {
           : this.simKeyPose ?? 'OPEN_PALM';
 
       const rightLm = buildSimulatedLandmarks(this.simPointer, pose, false);
-      const rightKey = this.classifier.recognize(rightLm, now, videoTime);
-      const right = this.classifier.processHand(rightLm, 'Right', 0.99, 0, now, videoTime, rightKey);
-      hands.push(right);
+      hands.push(this.classifier.processHand(rightLm, 'Right', 0.99, 0, now));
 
       if (this.simDualHand) {
-        const leftAnchor = this.getSimLeftAnchor(String(rightKey));
-        const leftLm = buildSimulatedLandmarks(leftAnchor, this.simLeftPose ?? pose, true);
-        const leftKey = this.classifier.recognize(leftLm, now, videoTime);
-        if (leftKey !== rightKey) hands.push(this.classifier.processHand(leftLm, 'Left', 0.99, 1, now, videoTime, leftKey));
+        const mirroredAnchor: Vec2 = {
+          x: Math.max(0.05, Math.min(0.95, 1 - this.simPointer.x)),
+          y: this.simPointer.y,
+        };
+        const leftLm = buildSimulatedLandmarks(mirroredAnchor, pose, true);
+        hands.push(this.classifier.processHand(leftLm, 'Left', 0.99, 1, now));
       }
-      this.held = true;
-      this.inferenceFps = 60;
     }
-
-    // Between real inferences we hold the actual pose. Consumers advance on render time,
-    // while the tracker exposes no new full-pose edges on these copies.
-    const held = hands.length ? hands : this.held && this.source === 'camera' ? this.classifier.heldHands(dt) : [];
-    if (!hands.length && held.length) hands.push(...held.map(h => ({ ...h, pinchJustStarted: false, pinchJustEnded: false })));
 
     let dualHandDistance: number | null = null;
     let dualHandMidpoint: Vec2 | null = null;
@@ -571,11 +513,9 @@ export class HandTracker {
       timestamp: now,
       dt,
       hands,
-      held,
       dualHandDistance,
       dualHandMidpoint,
-      fps: Math.round(1 / dt),
-      inferenceFps: Math.round(this.inferenceFps),
+      fps: Math.round(this.fpsSmoothed),
       inferenceMs: Number(this.inferenceMsSmoothed.toFixed(1)),
       source: this.source,
       status: this.status,
