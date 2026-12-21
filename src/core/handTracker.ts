@@ -382,21 +382,19 @@ export class HandTracker {
       return false;
     }
 
+    // Only `ideal` constraints — a `min` frameRate throws OverconstrainedError on cameras capped below it.
+    // Ask for permission and finish model loading in parallel (the model is usually prewarmed already).
+    const streamPromise = navigator.mediaDevices.getUserMedia({
+      video: {
+        width: { ideal: 640 },
+        height: { ideal: 360 },
+        frameRate: { ideal: 60 },
+        facingMode: 'user',
+      },
+      audio: false,
+    });
     try {
       this.setStatus('loading', '正在请求摄像头权限...');
-      // Only `ideal` constraints — a `min` frameRate throws OverconstrainedError on cameras capped below it.
-      // Ask for permission and finish model loading in parallel (the model is usually prewarmed already).
-      const streamPromise = navigator.mediaDevices.getUserMedia({
-        video: {
-          width: { ideal: 640 },
-          height: { ideal: 360 },
-          frameRate: { ideal: 60 },
-          facingMode: 'user',
-        },
-        audio: false,
-      });
-      // If the timeout/model load fails, a late stream must not be left running with the camera LED on.
-      void streamPromise.catch(() => {}).then(s => { if (s && s !== this.stream) s.getTracks().forEach(t => t.stop()); });
       let timer = 0;
       const timeout = new Promise<never>((_, reject) => {
         timer = window.setTimeout(() => reject(new Error('摄像头请求超时，请检查权限或设备是否被占用。')), 12000);
@@ -426,6 +424,9 @@ export class HandTracker {
       );
       return true;
     } catch (err) {
+      // If permission resolves after we already failed (timeout / model error),
+      // stop that late stream so the camera LED doesn't stay on with no consumer.
+      void streamPromise.then(s => s.getTracks().forEach(t => t.stop())).catch(() => {});
       this.stopCameraStream();
       const message =
         err instanceof Error
