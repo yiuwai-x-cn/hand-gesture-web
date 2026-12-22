@@ -1,12 +1,11 @@
 import { GESTURE_META, type HandFrame, type TrackedHand } from '../types/hand';
-import { HandPointRenderer } from './handGL';
+import { HandSolidRenderer } from './handSolid';
 import { drawHandOutline } from './handOutline';
 
 /**
  * Hand overlay:
- * - Outline-first mode: a clean 2D silhouette stroke of the hand computed from the 21 landmarks
- *   (particle point-cloud is parked behind `useOutline` for now)
- * - Lightweight 2D HUD layer (reticle, pinch bridge, telemetry badge, indices).
+ * - Solid holographic hand: WebGL2 shaded 3D volume inflated from the exact silhouette outline
+ * - Lightweight 2D HUD layer (reticle, rim outline, pinch bridge, telemetry badge, indices).
  */
 export class SkeletonRenderer {
   private canvas: HTMLCanvasElement;
@@ -14,12 +13,9 @@ export class SkeletonRenderer {
   private width = 1;
   private height = 1;
   private dpr = 1;
-  private glCanvas: HTMLCanvasElement;
-  private handGL: HandPointRenderer;
+  private handSolid: HandSolidRenderer;
   public enabled = true;
   public showIndices = false;
-  /** Outline-first mode: draw the hand silhouette stroke instead of the GPU particle cloud. */
-  public useOutline = true;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -38,8 +34,7 @@ export class SkeletonRenderer {
     } else {
       document.body.appendChild(glCanvas);
     }
-    this.glCanvas = glCanvas;
-    this.handGL = new HandPointRenderer(glCanvas);
+    this.handSolid = new HandSolidRenderer(glCanvas);
   }
 
   public resize(width: number, height: number): void {
@@ -50,9 +45,7 @@ export class SkeletonRenderer {
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
-    this.glCanvas.style.width = `${this.width}px`;
-    this.glCanvas.style.height = `${this.height}px`;
-    this.handGL.resize(this.width, this.height);
+    this.handSolid.resize(this.width, this.height);
   }
 
   public render(frame: HandFrame): void {
@@ -60,28 +53,26 @@ export class SkeletonRenderer {
     ctx.clearRect(0, 0, this.width, this.height);
 
     if (!this.enabled || frame.hands.length === 0) {
-      this.handGL.clear();
+      this.handSolid.clear();
       return;
     }
 
-    if (this.useOutline) {
-      // 1. Clean silhouette outline
-      this.handGL.clear();
-      for (const hand of frame.hands) {
-        drawHandOutline(
-          ctx,
-          hand.landmarks,
-          this.width,
-          this.height,
-          GESTURE_META[hand.gesture].color
-        );
-      }
-    } else {
-      // 1. GPU particle hand
-      this.handGL.render(frame);
+    // 1. Solid 3D hologram surface (WebGL)
+    this.handSolid.render(frame);
+
+    // 2. Crisp silhouette rim + joint markers on top
+    for (const hand of frame.hands) {
+      drawHandOutline(
+        ctx,
+        hand.landmarks,
+        this.width,
+        this.height,
+        GESTURE_META[hand.gesture].color,
+        { fill: false, joints: true, glow: false, opacity: 0.42, jointOpacity: 0.6 }
+      );
     }
 
-    // 2. 2D HUD overlay
+    // 3. 2D HUD overlay
     this.drawHud(frame);
   }
 

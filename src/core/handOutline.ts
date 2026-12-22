@@ -262,14 +262,35 @@ function pointInPolygon(poly: Pt[], p: Pt): boolean {
   return inside;
 }
 
+export interface DrawOutlineOptions {
+  /** Faint inner body fill (used when the outline stands alone, not over the solid 3D pass). */
+  fill?: boolean;
+  /** Joint landmark markers on top of the outline. */
+  joints?: boolean;
+  /** Layered outer glow strokes (off when the WebGL solid pass already provides rim + halo). */
+  glow?: boolean;
+  /** Opacity multiplier for the silhouette strokes (1 = full strength). */
+  opacity?: number;
+  /** Opacity for the joint marker dots (defaults to `opacity`). */
+  jointOpacity?: number;
+}
+
 /** Draws a glowing outline of the hand silhouette onto a 2D canvas. */
 export function drawHandOutline(
   ctx: CanvasRenderingContext2D,
   lm: Vec3[],
   width: number,
   height: number,
-  accent: string
+  accent: string,
+  opts: DrawOutlineOptions = {}
 ): void {
+  const {
+    fill = true,
+    joints: drawJoints = true,
+    glow = true,
+    opacity = 1,
+    jointOpacity = opacity,
+  } = opts;
   const outline = buildHandOutline(lm, width, height);
   if (!outline) return;
   const { points, joints, scale } = outline;
@@ -291,35 +312,47 @@ export function drawHandOutline(
   };
 
   // Faint inner body so the silhouette reads as a solid hand, not just a wire
-  trace();
-  ctx.fillStyle = rgba(0.045);
-  ctx.fill();
+  if (fill) {
+    trace();
+    ctx.fillStyle = rgba(0.045 * opacity);
+    ctx.fill();
+  }
 
   // Layered glow: wide soft halo -> mid glow -> crisp core line
-  trace();
-  ctx.strokeStyle = rgba(0.1);
-  ctx.lineWidth = Math.max(10, scale * 0.06);
-  ctx.stroke();
+  if (glow) {
+    trace();
+    ctx.strokeStyle = rgba(0.1 * opacity);
+    ctx.lineWidth = Math.max(10, scale * 0.06);
+    ctx.stroke();
+
+    trace();
+    ctx.strokeStyle = rgba(0.26 * opacity);
+    ctx.lineWidth = Math.max(4.5, scale * 0.024);
+    ctx.stroke();
+  } else {
+    // Thin soft backing keeps the crisp line anti-aliased against the 3D surface
+    trace();
+    ctx.strokeStyle = rgba(0.22 * opacity);
+    ctx.lineWidth = Math.max(3, scale * 0.014);
+    ctx.stroke();
+  }
 
   trace();
-  ctx.strokeStyle = rgba(0.26);
-  ctx.lineWidth = Math.max(4.5, scale * 0.024);
-  ctx.stroke();
-
-  trace();
-  ctx.strokeStyle = rgba(0.96);
-  ctx.lineWidth = Math.max(1.6, scale * 0.01);
+  ctx.strokeStyle = rgba(0.96 * opacity);
+  ctx.lineWidth = glow ? Math.max(1.6, scale * 0.01) : Math.max(1.3, scale * 0.008);
   ctx.stroke();
 
   // Joint markers (fingertips slightly larger); folded landmarks outside the silhouette are skipped
-  for (let i = 0; i < joints.length; i++) {
-    const p = joints[i];
-    if (!pointInPolygon(points, p)) continue;
-    const rad = Math.max(1.6, scale * (TIP_INDICES.has(i) ? 0.014 : 0.008));
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
-    ctx.fillStyle = rgba(0.95);
-    ctx.fill();
+  if (drawJoints) {
+    for (let i = 0; i < joints.length; i++) {
+      const p = joints[i];
+      if (!pointInPolygon(points, p)) continue;
+      const rad = Math.max(1.6, scale * (TIP_INDICES.has(i) ? 0.014 : 0.008));
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, rad, 0, Math.PI * 2);
+      ctx.fillStyle = rgba(0.95 * jointOpacity);
+      ctx.fill();
+    }
   }
 
   ctx.restore();

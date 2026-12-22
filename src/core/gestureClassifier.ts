@@ -14,11 +14,6 @@ interface HandMemory {
 const PINCH_START_RATIO = 0.5;
 const PINCH_END_RATIO = 0.64;
 const GESTURE_STABLE_FRAMES = 2;
-const EDGE_MARGIN = 0.07;
-
-function expandActiveRange(v: number): number {
-  return clamp((v - EDGE_MARGIN) / (1 - EDGE_MARGIN * 2), 0, 1);
-}
 
 function dist2D(a: Vec2, b: Vec2): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
@@ -197,26 +192,20 @@ export class GestureClassifier {
       }
     }
 
-    // 7. Primary cursor point: midpoint between thumb & index when pinching/approaching pinch,
-    //    blending smoothly to index fingertip when pointing/open.
-    const pinchMid: Vec2 = {
-      x: (thumbTip.x + indexTip.x) * 0.5,
-      y: (thumbTip.y + indexTip.y) * 0.5,
-    };
-    const blendToPinch = isPinching ? 0.85 : pinchStrength * 0.45;
-    const rawCursor: Vec2 = {
-      x: expandActiveRange(indexTip.x * (1 - blendToPinch) + pinchMid.x * blendToPinch),
-      y: expandActiveRange(indexTip.y * (1 - blendToPinch) + pinchMid.y * blendToPinch),
-    };
+    // 7. Primary cursor point: locked 1:1 to the index fingertip so the focus reticle always
+    //    sits on the fingertip. While actually pinching it moves to the thumb/index midpoint
+    //    (the two tips nearly coincide then, so the hand-off is visually seamless).
+    const rawCursor: Vec2 = isPinching
+      ? {
+          x: (thumbTip.x + indexTip.x) * 0.5,
+          y: (thumbTip.y + indexTip.y) * 0.5,
+        }
+      : { x: indexTip.x, y: indexTip.y };
 
     const prevCursor = prev ? prev.cursor : rawCursor;
-    const cursorSpeed = dist2D(prevCursor, rawCursor);
-    const cursor: Vec2 = prev
-      ? {
-          x: adaptiveSmooth(prevCursor.x, rawCursor.x, cursorSpeed),
-          y: adaptiveSmooth(prevCursor.y, rawCursor.y, cursorSpeed),
-        }
-      : { ...rawCursor };
+    // Landmarks are already temporally smoothed above, so the cursor tracks them 1:1
+    // without a second filter stage (no extra lag between fingertip and reticle).
+    const cursor: Vec2 = { ...rawCursor };
 
     const dtSec = prev ? Math.max(0.008, (timestamp - prev.lastTimestamp) / 1000) : 0.016;
     const velocity: Vec2 = {
