@@ -1,6 +1,7 @@
 import { FilesetResolver, HandLandmarker } from '@mediapipe/tasks-vision';
 import type { HandFrame, TrackedHand, TrackerSource, TrackerStatus, Vec2, Vec3 } from '../types/hand';
 import { GestureClassifier } from './gestureClassifier';
+import { CANONICAL_JOINTS } from './handModel';
 
 const BASE_URL = import.meta.env.BASE_URL.endsWith('/')
   ? import.meta.env.BASE_URL
@@ -18,147 +19,214 @@ export interface TrackerCallbacks {
   onSourceChange?: (source: TrackerSource) => void;
 }
 
-/**
- * Generates a realistic 21-landmark synthetic hand centered around `anchor`
- * so users without a camera (or in quick preview mode) can test every gesture.
- */
-function buildSimulatedLandmarks(anchor: Vec2, pose: SimPose, flipX = false): Vec3[] {
-  const dir = flipX ? -1 : 1;
-  const scale = 0.145;
-  // Place wrist below anchor so index/pinch sits naturally near cursor
-  const wx = anchor.x - 0.015 * dir;
-  const wy = anchor.y + scale * 1.12;
+type V3 = [number, number, number];
 
-  const pt = (dx: number, dy: number, dz = 0): Vec3 => ({
-    x: wx + dx * scale * dir,
-    y: wy + dy * scale,
-    z: dz,
-  });
+function vSub(a: V3, b: V3): V3 {
+  return [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+}
+function vAdd(a: V3, b: V3): V3 {
+  return [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+}
+function vScale(a: V3, s: number): V3 {
+  return [a[0] * s, a[1] * s, a[2] * s];
+}
+function vLen(a: V3): number {
+  return Math.hypot(a[0], a[1], a[2]);
+}
+function vNorm(a: V3): V3 {
+  const l = vLen(a) || 1;
+  return [a[0] / l, a[1] / l, a[2] / l];
+}
+function vCross(a: V3, b: V3): V3 {
+  return [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+}
+function vDot(a: V3, b: V3): number {
+  return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+}
+function rotateAround(v: V3, axis: V3, angle: number): V3 {
+  const c = Math.cos(angle);
+  const s = Math.sin(angle);
+  const k = vCross(axis, v);
+  const kd = vDot(axis, v) * (1 - c);
+  return [
+    v[0] * c + k[0] * s + axis[0] * kd,
+    v[1] * c + k[1] * s + axis[1] * kd,
+    v[2] * c + k[2] * s + axis[2] * kd,
+  ];
+}
+const canVec = (i: number): V3 => [CANONICAL_JOINTS[i][0], CANONICAL_JOINTS[i][1], CANONICAL_JOINTS[i][2]];
 
-  // Extension factors per finger: 1 = extended, 0 = curled
-  let thumbExt = 1;
-  let indexExt = 1;
-  let middleExt = 1;
-  let ringExt = 1;
-  let pinkyExt = 1;
-  let pinching = false;
+interface SimPoseConfig {
+  fingers: number[][];
+  spread: number[];
+  thumb: number[];
+}
 
+function poseConfig(pose: SimPose): SimPoseConfig {
+  const relaxed = [0.12, 0.18, 0.12];
   switch (pose) {
-    case 'PINCH':
-      pinching = true;
-      thumbExt = 0.7;
-      indexExt = 0.72;
-      middleExt = 0.95;
-      ringExt = 0.92;
-      pinkyExt = 0.88;
-      break;
     case 'FIST':
-      thumbExt = 0.12;
-      indexExt = 0.14;
-      middleExt = 0.12;
-      ringExt = 0.12;
-      pinkyExt = 0.12;
-      break;
+      return {
+        fingers: [[1.28, 1.5, 1.0], [1.3, 1.5, 1.0], [1.3, 1.5, 1.0], [1.35, 1.55, 1.05]],
+        spread: [0, 0, 0, 0],
+        thumb: [0.55, 0.75, 0.45],
+      };
     case 'POINT':
-      thumbExt = 0.28;
-      indexExt = 1.05;
-      middleExt = 0.15;
-      ringExt = 0.14;
-      pinkyExt = 0.14;
-      break;
+      return {
+        fingers: [[0, 0, 0], [1.28, 1.5, 1.0], [1.3, 1.5, 1.0], [1.35, 1.55, 1.05]],
+        spread: [0, 0, 0, 0],
+        thumb: [0.55, 0.7, 0.4],
+      };
     case 'VICTORY':
-      thumbExt = 0.25;
-      indexExt = 1.05;
-      middleExt = 1.05;
-      ringExt = 0.15;
-      pinkyExt = 0.15;
-      break;
+      return {
+        fingers: [[0, 0, 0], [0, 0, 0], [1.3, 1.5, 1.0], [1.35, 1.55, 1.05]],
+        spread: [0.22, -0.2, 0, 0],
+        thumb: [0.55, 0.7, 0.4],
+      };
     case 'THUMB_UP':
-      thumbExt = 1.15;
-      indexExt = 0.14;
-      middleExt = 0.14;
-      ringExt = 0.14;
-      pinkyExt = 0.14;
-      break;
+      return {
+        fingers: [[1.28, 1.5, 1.0], [1.3, 1.5, 1.0], [1.3, 1.5, 1.0], [1.35, 1.55, 1.05]],
+        spread: [0, 0, 0, 0],
+        thumb: [0, 0, 0],
+      };
+    case 'PINCH':
+      return {
+        fingers: [[0, 0, 0], relaxed.slice(0, 3), relaxed.slice(0, 3), relaxed.slice(0, 3)],
+        spread: [0, 0, 0, 0],
+        thumb: [0, 0, 0],
+      };
     default:
-      break;
+      return {
+        fingers: [[0, 0, 0], [0, 0, 0], [0, 0, 0], [0, 0, 0]],
+        spread: [0, 0, 0, 0],
+        thumb: [0, 0, 0],
+      };
+  }
+}
+
+/**
+ * Generates a realistic 21-landmark synthetic hand using forward kinematics on the
+ * canonical hand rig (real 3D joint curls + pinch IK), so the GPU point-cloud hand
+ * behaves in simulator mode exactly like a camera-tracked hand.
+ */
+export function buildSimulatedLandmarks(
+  anchor: Vec2,
+  pose: SimPose,
+  flipX = false,
+  aspect = 0.7
+): Vec3[] {
+  const dir = flipX ? -1 : 1;
+  const S = 0.26; // normalized hand length (fraction of viewport height)
+  const cfg = poseConfig(pose);
+  const p: V3[] = CANONICAL_JOINTS.map((j) => [j[0], j[1], j[2]]);
+
+  // Finger chains: index, middle, ring, pinky
+  const fingerJoints: Array<[number, number, number, number]> = [
+    [5, 6, 7, 8],
+    [9, 10, 11, 12],
+    [13, 14, 15, 16],
+    [17, 18, 19, 20],
+  ];
+  for (let f = 0; f < 4; f++) {
+    const joints = fingerJoints[f];
+    const curls = cfg.fingers[f];
+    const spread = cfg.spread[f];
+    let cur: V3 = canVec(joints[0]);
+    for (let k = 0; k < 3; k++) {
+      let d: V3 = vNorm(vSub(canVec(joints[k + 1]), canVec(joints[k])));
+      if (spread !== 0) d = rotateAround(d, [0, 0, 1], spread);
+      const total = curls[0] + (k >= 1 ? curls[1] : 0) + (k >= 2 ? curls[2] : 0);
+      d = rotateAround(d, [1, 0, 0], total);
+      const len = vLen(vSub(canVec(joints[k + 1]), canVec(joints[k])));
+      cur = vAdd(cur, vScale(d, len));
+      p[joints[k + 1]] = [cur[0], cur[1], cur[2]];
+    }
   }
 
-  const lm: Vec3[] = new Array(21);
-  // 0: Wrist
-  lm[0] = pt(0, 0, 0);
-
-  // Thumb (1-4)
-  if (pinching) {
-    lm[1] = pt(-0.26, -0.18, -0.02);
-    lm[2] = pt(-0.44, -0.46, -0.03);
-    lm[3] = pt(-0.34, -0.78, -0.04);
-    lm[4] = pt(-0.18, -1.03, -0.05);
-  } else if (pose === 'THUMB_UP') {
-    lm[1] = pt(-0.24, -0.22, -0.02);
-    lm[2] = pt(-0.36, -0.56, -0.02);
-    lm[3] = pt(-0.38, -0.95, -0.02);
-    lm[4] = pt(-0.36, -1.36, -0.02);
-  } else {
-    lm[1] = pt(-0.24, -0.18, -0.02);
-    lm[2] = pt(-0.45 * (0.5 + 0.5 * thumbExt), -0.42, -0.02);
-    lm[3] = pt(-0.66 * (0.35 + 0.65 * thumbExt), -0.66 * (0.55 + 0.45 * thumbExt), -0.03);
-    lm[4] = pt(-0.84 * (0.2 + 0.8 * thumbExt), -0.9 * (0.45 + 0.55 * thumbExt), -0.03);
-  }
-
-  // Helper to build a 4-joint finger (MCP, PIP, DIP, TIP)
-  const buildFinger = (
-    baseIdx: number,
-    mcpX: number,
-    mcpY: number,
-    angle: number,
-    length: number,
-    ext: number,
-    overrideTip?: Vec3
-  ): void => {
-    const mcp = pt(mcpX, mcpY, 0);
-    const dx = Math.sin(angle);
-    const dy = -Math.cos(angle);
-    const pipDist = length * (0.28 + 0.16 * ext);
-    const dipDist = length * (0.14 + 0.54 * ext);
-    const tipDist = length * (0.04 + 0.96 * ext);
-
-    const curlY = (1 - ext) * 0.24;
-    lm[baseIdx] = mcp;
-    lm[baseIdx + 1] = pt(mcpX + dx * pipDist, mcpY + dy * pipDist, -0.01);
-    lm[baseIdx + 2] = pt(mcpX + dx * dipDist, mcpY + dy * dipDist + curlY * 0.4, -0.02);
-    lm[baseIdx + 3] =
-      overrideTip ?? pt(mcpX + dx * tipDist, mcpY + dy * tipDist + curlY, -0.03);
-  };
-
-  // Index (5-8)
-  const pinchTarget = pinching ? pt(-0.15, -1.06, -0.05) : undefined;
-  buildFinger(5, -0.22, -0.66, pose === 'VICTORY' ? -0.22 : -0.1, 0.86, indexExt, pinchTarget);
-
-  // Middle (9-12)
-  buildFinger(9, -0.02, -0.72, pose === 'VICTORY' ? 0.18 : 0.0, 0.96, middleExt);
-
-  // Ring (13-16)
-  buildFinger(13, 0.18, -0.68, 0.1, 0.88, ringExt);
-
-  // Pinky (17-20)
-  buildFinger(17, 0.36, -0.58, 0.22, 0.72, pinkyExt);
-
-  // Align active cursor fingertip / pinch midpoint exactly to `anchor` (1:1 pointer accuracy)
-  const refPt = pinching
-    ? { x: (lm[4].x + lm[8].x) * 0.5, y: (lm[4].y + lm[8].y) * 0.5 }
-    : lm[8];
-  const shiftX = anchor.x - refPt.x;
-  const shiftY = anchor.y - refPt.y;
-  for (let i = 0; i < lm.length; i++) {
-    lm[i] = {
-      x: lm[i].x + shiftX,
-      y: lm[i].y + shiftY,
-      z: lm[i].z,
+  // Thumb
+  if (pose === 'THUMB_UP') {
+    // Thumb rises along the radial side of the closed hand
+    p[1] = [-0.15, 0.09, 0.018];
+    p[2] = [-0.25, 0.205, 0.026];
+    p[3] = [-0.295, 0.345, 0.03];
+    p[4] = [-0.305, 0.475, 0.032];
+  } else if (pose === 'PINCH') {
+    const T: V3 = [-0.235, 0.45, 0.13];
+    const solveElbow = (root: V3, l1: number, l2: number, poleHint: V3): V3 => {
+      let d = vSub(T, root);
+      let D = vLen(d);
+      D = Math.max(Math.abs(l1 - l2) + 0.01, Math.min(l1 + l2 - 0.004, D));
+      d = vNorm(d);
+      const pole = vNorm(vSub(poleHint, vScale(d, vDot(poleHint, d))));
+      const cosA = Math.max(-1, Math.min(1, (l1 * l1 + D * D - l2 * l2) / (2 * l1 * D)));
+      const sinA = Math.sqrt(Math.max(0, 1 - cosA * cosA));
+      return vAdd(root, vAdd(vScale(d, l1 * cosA), vScale(pole, l1 * sinA)));
     };
+    // Index: MCP(5) fixed -> solve PIP(6), then DIP(7) & tip(8) toward T
+    {
+      const root = p[5];
+      const l1 = vLen(vSub(canVec(6), canVec(5)));
+      const l2a = vLen(vSub(canVec(7), canVec(6)));
+      const l2b = vLen(vSub(canVec(8), canVec(7)));
+      const l2 = l2a + l2b;
+      const elbow = solveElbow(root, l1, l2, [0.35, -0.1, 1]);
+      let d = vSub(T, root);
+      const D = Math.max(Math.abs(l1 - l2) + 0.01, Math.min(l1 + l2 - 0.004, vLen(d)));
+      d = vNorm(d);
+      const tip = vAdd(root, vScale(d, D));
+      const segA = l2a / l2;
+      p[6] = elbow;
+      p[7] = [
+        elbow[0] + (tip[0] - elbow[0]) * segA,
+        elbow[1] + (tip[1] - elbow[1]) * segA,
+        elbow[2] + (tip[2] - elbow[2]) * segA,
+      ];
+      p[8] = tip;
+    }
+    // Thumb: MCP(2) fixed -> solve IP(3) & tip(4) toward T
+    {
+      const root = p[2];
+      const l1 = vLen(vSub(canVec(3), canVec(2)));
+      const l2 = vLen(vSub(canVec(4), canVec(3)));
+      const elbow = solveElbow(root, l1, l2, [0.7, 0.5, 0.8]);
+      let d = vSub(T, root);
+      const D = Math.max(Math.abs(l1 - l2) + 0.01, Math.min(l1 + l2 - 0.004, vLen(d)));
+      d = vNorm(d);
+      p[3] = elbow;
+      p[4] = vAdd(root, vScale(d, D));
+    }
+  } else {
+    const joints: [number, number, number, number] = [1, 2, 3, 4];
+    const curls = cfg.thumb;
+    const baseDir = vNorm(vSub(canVec(2), canVec(1)));
+    const axis = vNorm(vCross([0, 0, 1], baseDir));
+    let cur: V3 = canVec(1);
+    for (let k = 0; k < 3; k++) {
+      let d: V3 = vNorm(vSub(canVec(joints[k + 1]), canVec(joints[k])));
+      const total = curls[0] + (k >= 1 ? curls[1] : 0) + (k >= 2 ? curls[2] : 0);
+      d = rotateAround(d, axis, total);
+      const len = vLen(vSub(canVec(joints[k + 1]), canVec(joints[k])));
+      cur = vAdd(cur, vScale(d, len));
+      p[joints[k + 1]] = [cur[0], cur[1], cur[2]];
+    }
   }
 
-  return lm;
+  // Canonical -> normalized image coordinates (screen-correct aspect)
+  let lms: Vec3[] = p.map((j) => ({
+    x: j[0] * S * aspect * dir + 0.5,
+    y: 1 - (j[1] * S + 0.5),
+    z: -j[2] * S * aspect,
+  }));
+
+  // Align active cursor target exactly to `anchor` (1:1 pointer accuracy)
+  const pinching = pose === 'PINCH';
+  const ref = pinching
+    ? { x: (lms[4].x + lms[8].x) * 0.5, y: (lms[4].y + lms[8].y) * 0.5 }
+    : { x: lms[8].x, y: lms[8].y };
+  const shiftX = anchor.x - ref.x;
+  const shiftY = anchor.y - ref.y;
+  lms = lms.map((pt) => ({ x: pt.x + shiftX, y: pt.y + shiftY, z: pt.z }));
+  return lms;
 }
 
 export class HandTracker {
@@ -506,7 +574,8 @@ export class HandTracker {
           ? 'POINT'
           : this.simKeyPose ?? 'OPEN_PALM';
 
-      const rightLm = buildSimulatedLandmarks(this.simPointer, pose, false);
+      const aspect = (window.innerHeight || 900) / (window.innerWidth || 1600);
+      const rightLm = buildSimulatedLandmarks(this.simPointer, pose, false, aspect);
       hands.push(this.classifier.processHand(rightLm, 'Right', 0.99, 0, now));
 
       if (this.simDualHand) {
@@ -514,7 +583,7 @@ export class HandTracker {
           x: Math.max(0.05, Math.min(0.95, 1 - this.simPointer.x)),
           y: this.simPointer.y,
         };
-        const leftLm = buildSimulatedLandmarks(mirroredAnchor, pose, true);
+        const leftLm = buildSimulatedLandmarks(mirroredAnchor, pose, true, aspect);
         hands.push(this.classifier.processHand(leftLm, 'Left', 0.99, 1, now));
       }
     }

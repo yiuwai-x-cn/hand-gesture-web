@@ -1,47 +1,25 @@
 import { GESTURE_META, type HandFrame, type TrackedHand } from '../types/hand';
+import { HandPointRenderer } from './handGL';
+import { drawHandOutline } from './handOutline';
 
-const HAND_CONNECTIONS: Array<[number, number]> = [
-  // Thumb
-  [0, 1],
-  [1, 2],
-  [2, 3],
-  [3, 4],
-  // Index
-  [0, 5],
-  [5, 6],
-  [6, 7],
-  [7, 8],
-  // Middle
-  [0, 9],
-  [9, 10],
-  [10, 11],
-  [11, 12],
-  // Ring
-  [0, 13],
-  [13, 14],
-  [14, 15],
-  [15, 16],
-  // Pinky
-  [0, 17],
-  [17, 18],
-  [18, 19],
-  [19, 20],
-  // Palm bridge
-  [5, 9],
-  [9, 13],
-  [13, 17],
-];
-
-const FINGERTIP_INDICES = new Set([4, 8, 12, 16, 20]);
-
+/**
+ * Hand overlay:
+ * - Outline-first mode: a clean 2D silhouette stroke of the hand computed from the 21 landmarks
+ *   (particle point-cloud is parked behind `useOutline` for now)
+ * - Lightweight 2D HUD layer (reticle, pinch bridge, telemetry badge, indices).
+ */
 export class SkeletonRenderer {
   private canvas: HTMLCanvasElement;
   private ctx: CanvasRenderingContext2D;
   private width = 1;
   private height = 1;
   private dpr = 1;
+  private glCanvas: HTMLCanvasElement;
+  private handGL: HandPointRenderer;
   public enabled = true;
   public showIndices = false;
+  /** Outline-first mode: draw the hand silhouette stroke instead of the GPU particle cloud. */
+  public useOutline = true;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -50,23 +28,65 @@ export class SkeletonRenderer {
       throw new Error('Failed to initialize 2D context for skeleton overlay.');
     }
     this.ctx = ctx;
+
+    // Dedicated WebGL canvas layered below the 2D HUD canvas
+    const glCanvas = document.createElement('canvas');
+    glCanvas.className = 'hand-canvas';
+    glCanvas.setAttribute('aria-hidden', 'true');
+    if (canvas.parentElement) {
+      canvas.parentElement.insertBefore(glCanvas, canvas);
+    } else {
+      document.body.appendChild(glCanvas);
+    }
+    this.glCanvas = glCanvas;
+    this.handGL = new HandPointRenderer(glCanvas);
   }
 
   public resize(width: number, height: number): void {
-    // Keep overlay at 1x CSS pixel resolution to avoid 4x pixel fill overhead on HiDPI displays
+    // 2D HUD stays at 1x CSS resolution to avoid HiDPI fill overhead
     this.dpr = 1;
     this.width = Math.max(1, width);
     this.height = Math.max(1, height);
     this.canvas.width = Math.round(this.width * this.dpr);
     this.canvas.height = Math.round(this.height * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.glCanvas.style.width = `${this.width}px`;
+    this.glCanvas.style.height = `${this.height}px`;
+    this.handGL.resize(this.width, this.height);
   }
 
   public render(frame: HandFrame): void {
     const ctx = this.ctx;
     ctx.clearRect(0, 0, this.width, this.height);
 
-    if (!this.enabled || frame.hands.length === 0) return;
+    if (!this.enabled || frame.hands.length === 0) {
+      this.handGL.clear();
+      return;
+    }
+
+    if (this.useOutline) {
+      // 1. Clean silhouette outline
+      this.handGL.clear();
+      for (const hand of frame.hands) {
+        drawHandOutline(
+          ctx,
+          hand.landmarks,
+          this.width,
+          this.height,
+          GESTURE_META[hand.gesture].color
+        );
+      }
+    } else {
+      // 1. GPU particle hand
+      this.handGL.render(frame);
+    }
+
+    // 2. 2D HUD overlay
+    this.drawHud(frame);
+  }
+
+  private drawHud(frame: HandFrame): void {
+    const ctx = this.ctx;
 
     // Dual-hand laser tether
     if (frame.hands.length >= 2 && frame.dualHandDistance !== null && frame.dualHandMidpoint) {
@@ -89,7 +109,6 @@ export class SkeletonRenderer {
       ctx.stroke();
       ctx.setLineDash([]);
 
-      // Distance badge at midpoint
       const label = `SPAN ${(frame.dualHandDistance * 100).toFixed(0)}u`;
       ctx.font = '600 10px "JetBrains Mono", monospace';
       const tw = ctx.measureText(label).width;
@@ -106,94 +125,26 @@ export class SkeletonRenderer {
     }
 
     for (const hand of frame.hands) {
-      this.drawHand(hand, frame.timestamp);
+      this.drawHandHud(hand, frame.timestamp);
     }
   }
 
-  private drawHand(hand: TrackedHand, now: number): void {
+  private drawHandHud(hand: TrackedHand, now: number): void {
     const ctx = this.ctx;
     const meta = GESTURE_META[hand.gesture];
     const accent = meta.color;
     const lm = hand.landmarks;
     const w = this.width;
     const h = this.height;
+    const minDim = Math.min(w, h);
 
-    ctx.save();
-
-    // 1. Palm energy polygon fill (very subtle holographic mesh)
-    ctx.beginPath();
-    const palmIndices = [0, 5, 9, 13, 17];
-    palmIndices.forEach((idx, i) => {
-      const px = lm[idx].x * w;
-      const py = lm[idx].y * h;
-      if (i === 0) ctx.moveTo(px, py);
-      else ctx.lineTo(px, py);
-    });
-    ctx.closePath();
-    ctx.fillStyle = `${accent}14`;
-    ctx.fill();
-
-    // 2. Fast layered neon bone glow (avoids slow canvas shadowBlur)
-    ctx.lineCap = 'round';
-    ctx.lineJoin = 'round';
-    ctx.strokeStyle = `${accent}33`;
-    ctx.lineWidth = 9;
-    ctx.beginPath();
-    for (const [a, b] of HAND_CONNECTIONS) {
-      ctx.moveTo(lm[a].x * w, lm[a].y * h);
-      ctx.lineTo(lm[b].x * w, lm[b].y * h);
-    }
-    ctx.stroke();
-
-    ctx.strokeStyle = `${accent}99`;
-    ctx.lineWidth = 4;
-    ctx.stroke();
-
-    // 3. Crisp inner core skeleton line
-    ctx.strokeStyle = '#e6fbff';
-    ctx.lineWidth = 1.5;
-    ctx.stroke();
-
-    // 4. Joint nodes and fingertip reticles
-    for (let i = 0; i < lm.length; i++) {
-      const px = lm[i].x * w;
-      const py = lm[i].y * h;
-      const isTip = FINGERTIP_INDICES.has(i);
-
-      if (isTip) {
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.4;
-        ctx.beginPath();
-        ctx.arc(px, py, 6.5, 0, Math.PI * 2);
-        ctx.stroke();
-
-        ctx.fillStyle = '#ffffff';
-        ctx.beginPath();
-        ctx.arc(px, py, 2.4, 0, Math.PI * 2);
-        ctx.fill();
-      } else {
-        ctx.fillStyle = '#071320';
-        ctx.strokeStyle = accent;
-        ctx.lineWidth = 1.2;
-        ctx.beginPath();
-        ctx.arc(px, py, 3, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.stroke();
-      }
-
-      if (this.showIndices) {
-        ctx.font = '500 9px "JetBrains Mono", monospace';
-        ctx.fillStyle = 'rgba(226, 245, 255, 0.85)';
-        ctx.fillText(String(i), px + 8, py - 4);
-      }
-    }
-
-    // 5. Palm center rotating HUD reticle
+    // Palm center rotating HUD reticle
     const pcx = hand.palmCenter.x * w;
     const pcy = hand.palmCenter.y * h;
     const spin = (now * 0.0018) % (Math.PI * 2);
-    const radius = Math.max(14, Math.min(28, hand.handScale * Math.min(w, h) * 0.22));
-    ctx.strokeStyle = `${accent}99`;
+    const radius = Math.max(14, Math.min(28, hand.handScale * minDim * 0.22));
+    ctx.save();
+    ctx.strokeStyle = `${accent}77`;
     ctx.lineWidth = 1.2;
     ctx.beginPath();
     ctx.arc(pcx, pcy, radius, spin, spin + Math.PI * 0.65);
@@ -202,7 +153,7 @@ export class SkeletonRenderer {
     ctx.arc(pcx, pcy, radius, spin + Math.PI, spin + Math.PI * 1.65);
     ctx.stroke();
 
-    // 6. Pinch energy bridge between thumb tip & index tip
+    // Pinch energy bridge between thumb tip & index tip
     if (hand.pinchStrength > 0.35) {
       const tx = hand.thumbTip.x * w;
       const ty = hand.thumbTip.y * h;
@@ -229,7 +180,15 @@ export class SkeletonRenderer {
       ctx.stroke();
     }
 
-    // 7. Floating wrist telemetry badge
+    if (this.showIndices) {
+      ctx.font = '500 9px "JetBrains Mono", monospace';
+      ctx.fillStyle = 'rgba(226, 245, 255, 0.85)';
+      for (let i = 0; i < lm.length; i++) {
+        ctx.fillText(String(i), lm[i].x * w + 8, lm[i].y * h - 4);
+      }
+    }
+
+    // Floating wrist telemetry badge
     const wx = lm[0].x * w;
     const wy = lm[0].y * h;
     const tagX = Math.max(16, Math.min(w - 156, wx + 22));
@@ -248,12 +207,10 @@ export class SkeletonRenderer {
     ctx.fillRect(tagX, tagY, 138, 34);
     ctx.strokeRect(tagX, tagY, 138, 34);
 
-    // Accent strip
     ctx.fillStyle = accent;
     ctx.fillRect(tagX, tagY, 3, 34);
 
     ctx.font = '700 10px "JetBrains Mono", monospace';
-    ctx.fillStyle = accent;
     ctx.textAlign = 'left';
     ctx.textBaseline = 'top';
     const handTag = hand.handedness === 'Right' ? 'R-HAND' : 'L-HAND';
@@ -266,7 +223,6 @@ export class SkeletonRenderer {
       tagX + 9,
       tagY + 19
     );
-
     ctx.restore();
   }
 }
