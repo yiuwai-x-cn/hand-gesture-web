@@ -4,10 +4,9 @@ import type { GestureType } from '../types/hand';
  * CPU-simulated particle pool for one hand, rendered as GPU instances (stretched streaks).
  *
  * Particle kinds:
- *   0 ember  - peels off the silhouette edge and curls upward (dissolve boundary embers)
+ *   0 ember  - peels off the silhouette edge and drifts upward (dissolve boundary embers)
  *   1 inner  - slow drifting motes inside the hand volume
- *   2 jet    - fast burst from a fingertip (POINT / VICTORY / THUMB_UP)
- *   3 burst  - radial ring emitted on gesture switch / shockwave
+ *   3 burst  - radial ring emitted on gesture switch
  *   4 swirl  - pulled into a vortex (FIST -> palm, PINCH -> pinch midpoint)
  */
 
@@ -25,12 +24,6 @@ export interface ParticleCtx {
   palm: Pt;
   pinchMid: Pt;
   gesture: GestureType;
-  thumbTip: Pt;
-  indexTip: Pt;
-  indexDir: Pt;
-  middleTip: Pt;
-  middleDir: Pt;
-  thumbDir: Pt;
   handVel: Pt;
   reveal: number;
 }
@@ -40,7 +33,6 @@ const TAU = Math.PI * 2;
 
 const M_EMBER = 0;
 const M_INNER = 1;
-const M_JET = 2;
 const M_BURST = 3;
 const M_SWIRL = 4;
 
@@ -69,10 +61,8 @@ export class HandParticles {
 
   private accEdge = 0;
   private accInner = 0;
-  private accJet = 0;
   private accSwirl = 0;
   private accTrail = 0;
-  private jetFlip = false;
 
   private rng: () => number;
 
@@ -167,25 +157,6 @@ export class HandParticles {
     );
   }
 
-  private spawnJet(ctx: ParticleCtx, tip: Pt, dir: Pt, vScale: number, sizeK: number): void {
-    const jitter = (this.rng() - 0.5) * 0.20;
-    const cs = Math.cos(jitter);
-    const sn = Math.sin(jitter);
-    const dx = dir.x * cs - dir.y * sn;
-    const dy = dir.x * sn + dir.y * cs;
-    const sp = (150 + this.rng() * 260) * vScale;
-    this.add(
-      M_JET,
-      tip.x + dir.x * ctx.scale * 0.02 + (this.rng() - 0.5) * 3,
-      tip.y + dir.y * ctx.scale * 0.02 + (this.rng() - 0.5) * 3,
-      dx * sp,
-      dy * sp,
-      0.34 + this.rng() * 0.5,
-      (1.1 + this.rng() * 1.3) * sizeK,
-      0.55 + this.rng() * 0.45
-    );
-  }
-
   private spawnSwirl(ctx: ParticleCtx, sizeK: number): void {
     const e = this.randomOutlinePoint(ctx);
     const t = 0.2 + this.rng() * 0.85;
@@ -267,24 +238,6 @@ export class HandParticles {
       this.spawnInner(ctx, sizeK);
     }
 
-    let jetRate = 0;
-    if (g === 'POINT') jetRate = 125;
-    else if (g === 'VICTORY') jetRate = 85;
-    else if (g === 'THUMB_UP') jetRate = 100;
-    this.accJet += jetRate * dt;
-    while (this.accJet >= 1) {
-      this.accJet -= 1;
-      if (g === 'POINT') {
-        this.spawnJet(ctx, ctx.indexTip, ctx.indexDir, vScale, sizeK);
-      } else if (g === 'VICTORY') {
-        this.jetFlip = !this.jetFlip;
-        if (this.jetFlip) this.spawnJet(ctx, ctx.indexTip, ctx.indexDir, vScale, sizeK);
-        else this.spawnJet(ctx, ctx.middleTip, ctx.middleDir, vScale, sizeK);
-      } else if (g === 'THUMB_UP') {
-        this.spawnJet(ctx, ctx.thumbTip, ctx.thumbDir, vScale, sizeK);
-      }
-    }
-
     const swirlRate = g === 'FIST' ? 85 : g === 'PINCH' ? 72 : 0;
     this.accSwirl += swirlRate * dt;
     while (this.accSwirl >= 1) {
@@ -328,10 +281,6 @@ export class HandParticles {
         ax = Math.sin(this.y[i] * 0.02 - t * 1.4 + sd * TAU) * 20;
         ay = Math.cos(this.x[i] * 0.017 + t * 1.2 + sd * 7.0) * 20 - 8;
         drag = 1.9;
-      } else if (m === M_JET) {
-        ax = Math.sin(this.y[i] * 0.02 + t * 2.0 + sd * TAU) * 40;
-        ay = Math.cos(this.x[i] * 0.02 - t * 1.7 + sd * 5.0) * 40;
-        drag = 2.6;
       } else if (m === M_BURST) {
         ax = Math.sin(this.y[i] * 0.02 + t * 1.6 + sd * TAU) * 30;
         ay = Math.cos(this.x[i] * 0.02 - t * 1.3 + sd * 8.0) * 30;
@@ -379,7 +328,7 @@ export class HandParticles {
       const flick = 0.68 + 0.32 * Math.sin(t * (9 + 14 * sd) + sd * 41);
       const alpha = fadeIn * fadeOut * flick;
       const m = this.mode[i];
-      const boost = m === M_JET ? 2.1 : m === M_BURST ? 1.5 : m === M_EMBER ? 1.5 : 1.2;
+      const boost = m === M_BURST ? 1.5 : m === M_EMBER ? 1.5 : 1.2;
       const tint = this.tint[i];
       const size = this.size[i] * (0.55 + 0.45 * (1 - lifeF));
       const k = offset + written * 8;

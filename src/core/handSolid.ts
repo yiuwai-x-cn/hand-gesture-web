@@ -507,12 +507,6 @@ export class HandSolidRenderer {
       ];
 
       // ---- particle context + simulation ----
-      const dirOf = (mcp: Pt, tip: Pt): Pt => {
-        const dx = tip.x - mcp.x;
-        const dy = tip.y - mcp.y;
-        const l = Math.hypot(dx, dy) || 1;
-        return { x: dx / l, y: dy / l };
-      };
       const pctx: ParticleCtx = {
         now,
         dt: dtSec,
@@ -522,12 +516,6 @@ export class HandSolidRenderer {
         palm: { x: palmX, y: palmY },
         pinchMid: { x: (P[4].x + P[8].x) * 0.5, y: (P[4].y + P[8].y) * 0.5 },
         gesture: hand.gesture,
-        thumbTip: P[4],
-        indexTip: P[8],
-        indexDir: dirOf(P[5], P[8]),
-        middleTip: P[12],
-        middleDir: dirOf(P[9], P[12]),
-        thumbDir: dirOf(P[1], P[4]),
         handVel: { x: st.velX, y: st.velY },
         reveal,
       };
