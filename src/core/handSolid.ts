@@ -1,37 +1,28 @@
 import { GESTURE_META, type GestureType, type HandFrame, type TrackedHand } from '../types/hand';
 import { buildHandOutline, type HandOutlineResult } from './handOutline';
-import { HandParticles, type ParticleCtx, type Pt } from './handParticles';
-import {
-  BODY_FS,
-  COMPOSITE_FS,
-  ENERGY_FS,
-  FULLSCREEN_VS,
-  PARTICLE_FS,
-  PARTICLE_VS,
-} from './handFxShaders';
+import { BODY_FS, COMPOSITE_FS, ENERGY_FS, FULLSCREEN_VS } from './handFxShaders';
 
 /**
  * Holographic hand renderer (WebGL2).
  *
  * Geometry still comes from the approved 2D silhouette (`buildHandOutline`), rasterised into a
  * mask and converted to an exact signed distance field (EDT). The SDF feeds an SDF-inflated 3D
- * body plus the bone-vein layer. Everything is composited in HDR:
+ * body and the bone-vein layer. Scene is rendered additively into an HDR buffer, then presented
+ * through a lens/grade pass (barrel + chromatic aberration + vignette + ACES + grade + grain +
+ * glitch).
  *
- *   scene (HDR RGBA16F):  BODY -> ENERGY -> PARTICLES (additive)
- *   post:                 lens/grade pass (barrel + chromatic aberration + vignette + ACES +
- *                         grade + grain + glitch)
- *
- * Light overlays (atmosphere, back-shell ghost, rim halo, tip flares, arcs, beam, shockwave,
- * bloom, anamorphic streak) are intentionally absent.
- *
- * Per-hand state machine drives entrance materialisation, gesture-switch pulse, idle glitches,
- * smoothed accent colour and the CPU particle pool.
+ * Per-hand state machine drives entrance materialisation, gesture-switch pulse, idle glitches
+ * and smoothed accent colour.
  */
 
 const MASK_SCALE = 0.72;
-const MAX_INSTANCES = 3200;
 const REVEAL_MS = 680;
 const FOLD_LIMIT = 1.05;
+
+interface Pt {
+  x: number;
+  y: number;
+}
 
 /** Post / grading tunables in one place. */
 const POST = {
@@ -246,11 +237,6 @@ interface HandState {
   gesture: GestureType;
   gestureChangedAt: number;
   pulse: number;
-  prevX: number;
-  prevY: number;
-  hasPrev: boolean;
-  velX: number;
-  velY: number;
   accent: [number, number, number];
   seed: number;
   glitchNext: number;
@@ -258,18 +244,15 @@ interface HandState {
   glitchDur: number;
   glitchOn: boolean;
   glitchValue: number;
-  particles: HandParticles;
   bones: Float32Array;
   boneW: Float32Array;
   boneCount: number;
 }
 
 interface Prepared {
-  hand: TrackedHand;
   st: HandState;
   outline: HandOutlineResult;
   geom: Geom;
-  particles: ParticleCtx;
   accent: [number, number, number];
   reveal: number;
   pulse: number;
@@ -286,13 +269,9 @@ export class HandSolidRenderer {
 
   private progBody: ShaderProgram;
   private progEnergy: ShaderProgram;
-  private progParticle: ShaderProgram;
   private progComposite: ShaderProgram;
 
   private fsVao: WebGLVertexArrayObject | null = null;
-  private partVao: WebGLVertexArrayObject | null = null;
-  private partBuf: WebGLBuffer | null = null;
-  private instData = new Float32Array(MAX_INSTANCES * 8);
 
   private sdfTex: WebGLTexture | null = null;
 
@@ -339,30 +318,9 @@ export class HandSolidRenderer {
 
     this.progBody = new ShaderProgram(gl, FULLSCREEN_VS, BODY_FS, 'body');
     this.progEnergy = new ShaderProgram(gl, FULLSCREEN_VS, ENERGY_FS, 'energy');
-    this.progParticle = new ShaderProgram(gl, PARTICLE_VS, PARTICLE_FS, 'particle');
     this.progComposite = new ShaderProgram(gl, FULLSCREEN_VS, COMPOSITE_FS, 'composite');
 
     this.fsVao = gl.createVertexArray();
-
-    // Particle instance buffer (stride 8 floats = 32 bytes)
-    const vao = gl.createVertexArray();
-    gl.bindVertexArray(vao);
-    const buf = gl.createBuffer();
-    gl.bindBuffer(gl.ARRAY_BUFFER, buf);
-    gl.bufferData(gl.ARRAY_BUFFER, this.instData.byteLength, gl.DYNAMIC_DRAW);
-    const stride = 32;
-    gl.enableVertexAttribArray(0);
-    gl.vertexAttribPointer(0, 2, gl.FLOAT, false, stride, 0);
-    gl.vertexAttribDivisor(0, 1);
-    gl.enableVertexAttribArray(1);
-    gl.vertexAttribPointer(1, 3, gl.FLOAT, false, stride, 8);
-    gl.vertexAttribDivisor(1, 1);
-    gl.enableVertexAttribArray(2);
-    gl.vertexAttribPointer(2, 3, gl.FLOAT, false, stride, 20);
-    gl.vertexAttribDivisor(2, 1);
-    gl.bindVertexArray(null);
-    this.partVao = vao;
-    this.partBuf = buf;
 
     // SDF texture (RG16F, linear, clamp)
     const tex = gl.createTexture();
@@ -443,29 +401,12 @@ export class HandSolidRenderer {
       if (!geom) continue;
 
       const P = outline.joints;
-      const palmX = hand.palmCenter.x * W;
-      const palmY = hand.palmCenter.y * H;
 
-      // ---- motion ----
-      if (st.hasPrev) {
-        const rawVx = (palmX - st.prevX) / dtSec;
-        const rawVy = (palmY - st.prevY) / dtSec;
-        st.velX += (rawVx - st.velX) * 0.35;
-        st.velY += (rawVy - st.velY) * 0.35;
-      } else {
-        st.hasPrev = true;
-        st.velX = 0;
-        st.velY = 0;
-      }
-      st.prevX = palmX;
-      st.prevY = palmY;
-
-      // ---- gesture switch -> pulse + shockwave burst ----
+      // ---- gesture switch -> pulse ----
       if (hand.gesture !== st.gesture) {
         if (now - st.gestureChangedAt > 120) {
           st.pulse = 1;
           st.gestureChangedAt = now;
-          st.particles.burst({ x: palmX, y: palmY }, geom.scale);
         }
         st.gesture = hand.gesture;
       }
@@ -506,21 +447,6 @@ export class HandSolidRenderer {
         st.accent[2] + (1.0 - st.accent[2]) * 0.22 * pulse,
       ];
 
-      // ---- particle context + simulation ----
-      const pctx: ParticleCtx = {
-        now,
-        dt: dtSec,
-        accent,
-        scale: geom.scale,
-        outline: outline.points,
-        palm: { x: palmX, y: palmY },
-        pinchMid: { x: (P[4].x + P[8].x) * 0.5, y: (P[4].y + P[8].y) * 0.5 },
-        gesture: hand.gesture,
-        handVel: { x: st.velX, y: st.velY },
-        reveal,
-      };
-      st.particles.update(pctx);
-
       // ---- vein data (relative to the energy rect origin) ----
       const ax0 = geom.ax0;
       const ay0 = geom.ay0;
@@ -555,11 +481,9 @@ export class HandSolidRenderer {
       st.boneCount = bc;
 
       prepared.push({
-        hand,
         st,
         outline,
         geom,
-        particles: pctx,
         accent,
         reveal,
         pulse,
@@ -586,7 +510,6 @@ export class HandSolidRenderer {
     gl.bindVertexArray(this.fsVao);
 
     const time = this.time;
-    let instCount = 0;
     let maxGlitch = 0;
 
     for (const pr of prepared) {
@@ -634,20 +557,7 @@ export class HandSolidRenderer {
       gl.uniform1fv(p.loc('uBoneW[0]'), st.boneW);
       gl.uniform1i(p.loc('uBoneCount'), st.boneCount);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      // collect particle instances
-      if (instCount < MAX_INSTANCES) {
-        instCount += st.particles.writeInstances(
-          this.instData,
-          instCount * 8,
-          MAX_INSTANCES - instCount,
-          pr.particles
-        );
-      }
     }
-
-    // ---- L4: particles ----
-    if (instCount > 0) this.drawParticles(instCount);
 
     // -----------------------------------------------------------------------
     // 2. Lens / grade pass
@@ -677,19 +587,6 @@ export class HandSolidRenderer {
     gl.uniform1f(pc.loc('uExposure'), POST.exposure);
     gl.uniform1f(pc.loc('uGlitch'), maxGlitch);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-  }
-
-  private drawParticles(count: number): void {
-    const gl = this.gl;
-    const p = this.progParticle;
-    gl.useProgram(p.prog);
-    gl.bindVertexArray(this.partVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.partBuf);
-    gl.bufferSubData(gl.ARRAY_BUFFER, 0, this.instData, 0, count * 8);
-    gl.uniform2f(p.loc('uRes'), this.rw, this.rh);
-    gl.uniform2f(p.loc('uDev'), this.devX, this.devY);
-    gl.drawArraysInstanced(gl.TRIANGLES, 0, 6, count);
-    gl.bindVertexArray(this.fsVao);
   }
 
   // -------------------------------------------------------------------------
@@ -807,11 +704,6 @@ export class HandSolidRenderer {
         gesture: hand.gesture,
         gestureChangedAt: -1e9,
         pulse: 0,
-        prevX: 0,
-        prevY: 0,
-        hasPrev: false,
-        velX: 0,
-        velY: 0,
         accent: [target[0], target[1], target[2]],
         seed: 0.137 + hand.id * 0.31,
         glitchNext: now + 3800 + hand.id * 1700,
@@ -819,7 +711,6 @@ export class HandSolidRenderer {
         glitchDur: 120,
         glitchOn: false,
         glitchValue: 0,
-        particles: new HandParticles(1337 + hand.id * 977),
         bones: new Float32Array(24 * 4),
         boneW: new Float32Array(24),
         boneCount: 0,

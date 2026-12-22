@@ -1,14 +1,13 @@
 /**
  * GLSL for the holographic hand pipeline (WebGL2 / GLSL ES 3.00).
  *
- * Layers, back to front, all rendered additively into an HDR RGBA16F buffer:
+ * Layers, back to front, both rendered additively into an HDR RGBA16F buffer:
  *   BODY   - SDF-inflated 3D hologram body (L3)
  *   ENERGY - bone energy veins inside the silhouette (L2)
- *   PART   - CPU-simulated GPU particles (instanced, velocity-stretched) (L4)
- * Then lens/grade pass: barrel + chromatic aberration + vignette + ACES + grade + grain.
+ * Then a lens/grade pass: barrel + chromatic aberration + vignette + ACES + grade + grain.
  *
- * Light overlays (atmosphere, back-shell ghost, rim halo, tip flares, arcs, beam,
- * shockwave, bloom, anamorphic streak) are intentionally not part of this stack.
+ * No light overlays (atmosphere, ghost, halo, flares, arcs, beam, ring, bloom, streak)
+ * and no particle layer are part of this stack.
  */
 
 export const FULLSCREEN_VS = `#version 300 es
@@ -268,51 +267,6 @@ void main() {
   acc += veinCol * (veinHot * 1.05 + veinSoft * 0.42) * vis * (0.55 + 0.9 * uPulse);
 
   outColor = vec4(acc, 1.0);
-}
-`;
-
-/** L4: instanced particle streaks. */
-export const PARTICLE_VS = `#version 300 es
-precision highp float;
-layout(location = 0) in vec2 aPos;
-layout(location = 1) in vec3 aVelSize;
-layout(location = 2) in vec3 aColor;
-uniform vec2 uRes;
-uniform vec2 uDev;
-out vec2 vUV;
-out vec3 vColor;
-void main() {
-  vec2 corners[6];
-  corners[0] = vec2(-1.0, -1.0);
-  corners[1] = vec2( 1.0, -1.0);
-  corners[2] = vec2(-1.0,  1.0);
-  corners[3] = vec2( 1.0,  1.0);
-  corners[4] = vec2(-1.0,  1.0);
-  corners[5] = vec2( 1.0, -1.0);
-  vec2 cr = corners[gl_VertexID];
-  vec2 vel = aVelSize.xy;
-  float sp = length(vel);
-  vec2 dir = sp > 1e-3 ? vel / sp : vec2(0.0, -1.0);
-  vec2 nrm = vec2(-dir.y, dir.x);
-  float halfLen = aVelSize.z * (0.85 + min(sp * 0.016, 5.0));
-  vec2 p = aPos + dir * cr.x * halfLen + nrm * cr.y * aVelSize.z;
-  vec2 css = p * uDev;
-  gl_Position = vec4(css.x / uRes.x * 2.0 - 1.0, 1.0 - css.y / uRes.y * 2.0, 0.0, 1.0);
-  vUV = cr;
-  vColor = aColor;
-}
-`;
-
-export const PARTICLE_FS = `#version 300 es
-precision highp float;
-in vec2 vUV;
-in vec3 vColor;
-out vec4 outColor;
-void main() {
-  float along = max(0.0, 1.0 - vUV.x * vUV.x);
-  float across = exp(-vUV.y * vUV.y * 3.4);
-  float prof = along * across * 0.85 + pow(along, 3.0) * exp(-vUV.y * vUV.y * 9.0) * 1.15;
-  outColor = vec4(vColor * prof, 1.0);
 }
 `;
 
