@@ -2,32 +2,30 @@ import { GESTURE_META, type GestureType, type HandFrame, type TrackedHand } from
 import { buildHandOutline, type HandOutlineResult } from './handOutline';
 import { HandParticles, type ParticleCtx, type Pt } from './handParticles';
 import {
-  ATMO_FS,
-  BACK_FS,
-  BLOOM_DOWN_FS,
-  BLOOM_UP_FS,
   BODY_FS,
   COMPOSITE_FS,
   ENERGY_FS,
   FULLSCREEN_VS,
   PARTICLE_FS,
   PARTICLE_VS,
-  STREAK_FS,
 } from './handFxShaders';
 
 /**
- * Cinematic holographic hand renderer (WebGL2).
+ * Holographic hand renderer (WebGL2).
  *
  * Geometry still comes from the approved 2D silhouette (`buildHandOutline`), rasterised into a
  * mask and converted to an exact signed distance field (EDT). The SDF feeds an SDF-inflated 3D
- * body plus every energy layer. Everything is composited in HDR with a film-style post chain:
+ * body plus the bone-vein layer. Everything is composited in HDR:
  *
- *   scene (HDR RGBA16F):  ATMO -> BACK -> BODY -> ENERGY -> PARTICLES (additive)
- *   post:                 bright-pass -> 4-level bloom -> anamorphic streak -> composite
- *                         (barrel + chromatic aberration + vignette + ACES + grade + grain + glitch)
+ *   scene (HDR RGBA16F):  BODY -> ENERGY -> PARTICLES (additive)
+ *   post:                 lens/grade pass (barrel + chromatic aberration + vignette + ACES +
+ *                         grade + grain + glitch)
  *
- * Per-hand state machine drives entrance materialisation, gesture-switch shockwaves, idle
- * glitches, smoothed accent colour and the CPU particle pool.
+ * Light overlays (atmosphere, back-shell ghost, rim halo, tip flares, arcs, beam, shockwave,
+ * bloom, anamorphic streak) are intentionally absent.
+ *
+ * Per-hand state machine drives entrance materialisation, gesture-switch pulse, idle glitches,
+ * smoothed accent colour and the CPU particle pool.
  */
 
 const MASK_SCALE = 0.72;
@@ -37,17 +35,12 @@ const FOLD_LIMIT = 1.05;
 
 /** Post / grading tunables in one place. */
 const POST = {
-  threshold: 0.62,
-  knee: 0.30,
-  bloom: 0.42,
-  streak: 0.14,
   exposure: 1.0,
-  ca: 1.0,
-  vignette: 0.55,
-  grain: 0.85,
+  ca: 0.55,
+  vignette: 0.45,
+  grain: 0.8,
 };
 
-const TIP_INDICES = [4, 8, 12, 16, 20];
 const PALM_BONES: Array<[number, number]> = [
   [0, 1],
   [0, 5],
@@ -127,11 +120,6 @@ function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
 
-function smoothstep(a: number, b: number, x: number): number {
-  const t = clamp((x - a) / (b - a), 0, 1);
-  return t * t * (3 - 2 * t);
-}
-
 function hexToLinear(hex: string): [number, number, number] {
   const clean = hex.replace('#', '');
   const full = clean.length === 3 ? clean.replace(/./g, (c) => c + c) : clean;
@@ -141,11 +129,6 @@ function hexToLinear(hex: string): [number, number, number] {
     Math.pow(((n >> 8) & 255) / 255, 2.2),
     Math.pow((n & 255) / 255, 2.2),
   ];
-}
-
-function hashN(n: number): number {
-  const s = Math.sin(n * 127.1) * 43758.5453;
-  return s - Math.floor(s);
 }
 
 function bendAngle(a: Pt, b: Pt, c: Pt): number {
@@ -254,10 +237,6 @@ interface Geom {
   ay0: number;
   abw: number;
   abh: number;
-  palmRelX: number;
-  palmRelY: number;
-  atmoPalmX: number;
-  atmoPalmY: number;
   scale: number;
 }
 
@@ -267,7 +246,6 @@ interface HandState {
   gesture: GestureType;
   gestureChangedAt: number;
   pulse: number;
-  beamI: number;
   prevX: number;
   prevY: number;
   hasPrev: boolean;
@@ -284,10 +262,6 @@ interface HandState {
   bones: Float32Array;
   boneW: Float32Array;
   boneCount: number;
-  tipPos: Float32Array;
-  tipGlow: Float32Array;
-  arcSeg: Float32Array;
-  arcW: Float32Array;
 }
 
 interface Prepared {
@@ -300,11 +274,6 @@ interface Prepared {
   reveal: number;
   pulse: number;
   glitch: number;
-  ring: [number, number, number, number];
-  beamA: [number, number];
-  beamB: [number, number];
-  beamI: number;
-  arcsActive: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -315,14 +284,9 @@ export class HandSolidRenderer {
   private canvas: HTMLCanvasElement;
   private gl: WebGL2RenderingContext;
 
-  private progAtmo: ShaderProgram;
-  private progBack: ShaderProgram;
   private progBody: ShaderProgram;
   private progEnergy: ShaderProgram;
   private progParticle: ShaderProgram;
-  private progDown: ShaderProgram;
-  private progUp: ShaderProgram;
-  private progStreak: ShaderProgram;
   private progComposite: ShaderProgram;
 
   private fsVao: WebGLVertexArrayObject | null = null;
@@ -333,12 +297,6 @@ export class HandSolidRenderer {
   private sdfTex: WebGLTexture | null = null;
 
   private rtScene: RT | null = null;
-  private rtHalf: RT | null = null;
-  private rtQuarter: RT | null = null;
-  private rtEighth: RT | null = null;
-  private rtSixteenth: RT | null = null;
-  private rtStreakA: RT | null = null;
-  private rtStreakB: RT | null = null;
   private rtFormat: number;
   private rtType: number;
 
@@ -379,14 +337,9 @@ export class HandSolidRenderer {
     this.rtFormat = floatOk ? gl.RGBA16F : gl.RGBA8;
     this.rtType = floatOk ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
 
-    this.progAtmo = new ShaderProgram(gl, FULLSCREEN_VS, ATMO_FS, 'atmo');
-    this.progBack = new ShaderProgram(gl, FULLSCREEN_VS, BACK_FS, 'back');
     this.progBody = new ShaderProgram(gl, FULLSCREEN_VS, BODY_FS, 'body');
     this.progEnergy = new ShaderProgram(gl, FULLSCREEN_VS, ENERGY_FS, 'energy');
     this.progParticle = new ShaderProgram(gl, PARTICLE_VS, PARTICLE_FS, 'particle');
-    this.progDown = new ShaderProgram(gl, FULLSCREEN_VS, BLOOM_DOWN_FS, 'bloomDown');
-    this.progUp = new ShaderProgram(gl, FULLSCREEN_VS, BLOOM_UP_FS, 'bloomUp');
-    this.progStreak = new ShaderProgram(gl, FULLSCREEN_VS, STREAK_FS, 'streak');
     this.progComposite = new ShaderProgram(gl, FULLSCREEN_VS, COMPOSITE_FS, 'composite');
 
     this.fsVao = gl.createVertexArray();
@@ -455,14 +408,7 @@ export class HandSolidRenderer {
     this.canvas.style.height = `${H}px`;
 
     this.disposeTargets();
-    const gw = (n: number): number => Math.max(1, Math.ceil(n / 2));
     this.rtScene = this.createRT(rw, rh);
-    this.rtHalf = this.createRT(gw(rw), gw(rh));
-    this.rtQuarter = this.createRT(gw(gw(rw)), gw(gw(rh)));
-    this.rtEighth = this.createRT(gw(gw(gw(rw))), gw(gw(gw(rh))));
-    this.rtSixteenth = this.createRT(gw(gw(gw(gw(rw)))), gw(gw(gw(gw(rh)))));
-    this.rtStreakA = this.createRT(gw(gw(rw)), gw(gw(rh)));
-    this.rtStreakB = this.createRT(gw(gw(rw)), gw(gw(rh)));
   }
 
   public clear(): void {
@@ -493,7 +439,7 @@ export class HandSolidRenderer {
       st.lastSeen = now;
       const outline = buildHandOutline(hand.landmarks, W, H);
       if (!outline || outline.points.length < 4) continue;
-      const geom = this.computeGeometry(outline, hand, W, H);
+      const geom = this.computeGeometry(outline);
       if (!geom) continue;
 
       const P = outline.joints;
@@ -587,10 +533,9 @@ export class HandSolidRenderer {
       };
       st.particles.update(pctx);
 
-      // ---- energy data (relative to the atmosphere rect origin) ----
+      // ---- vein data (relative to the energy rect origin) ----
       const ax0 = geom.ax0;
       const ay0 = geom.ay0;
-      const rx = (q: Pt): Pt => ({ x: q.x - ax0, y: q.y - ay0 });
 
       // bones
       const bones = st.bones;
@@ -621,110 +566,6 @@ export class HandSolidRenderer {
       }
       st.boneCount = bc;
 
-      // fingertip flares
-      const tips = st.tipGlow;
-      const tipDefaults = [0.26, 0.30, 0.30, 0.24, 0.22];
-      for (let k = 0; k < 5; k++) tips[k] = tipDefaults[k];
-      switch (hand.gesture) {
-        case 'POINT':
-          tips[1] = 1.3;
-          break;
-        case 'VICTORY':
-          tips[1] = 0.95;
-          tips[2] = 0.95;
-          break;
-        case 'PINCH':
-          // the two tips nearly touch, so their flares overlap: keep each moderate
-          // to get a hot spark with a gradient instead of a clipped white ball
-          tips[0] = 0.8;
-          tips[1] = 0.8;
-          break;
-        case 'THUMB_UP':
-          tips[0] = 1.3;
-          break;
-        case 'FIST':
-          for (let k = 0; k < 5; k++) tips[k] = 0.07;
-          break;
-        default:
-          break;
-      }
-      const tipMul = (1 + pulse * 1.3) * (0.72 + 0.42 * hand.openness) * reveal;
-      for (let k = 0; k < 5; k++) {
-        const q = rx(P[TIP_INDICES[k]]);
-        st.tipPos[k * 2] = q.x;
-        st.tipPos[k * 2 + 1] = q.y;
-        st.tipGlow[k] = tips[k] * tipMul;
-      }
-
-      // pinch lightning arcs
-      const arcSeg = st.arcSeg;
-      const arcW = st.arcW;
-      arcSeg.fill(0);
-      arcW.fill(0);
-      let arcsActive = false;
-      // only arc across a real gap between the tips; when they touch, flares + swirl carry the effect
-      const pinchGap = Math.hypot(P[4].x - P[8].x, P[4].y - P[8].y);
-      const arcGate = smoothstep(geom.scale * 0.17, geom.scale * 0.36, pinchGap);
-      const pinchI = clamp((hand.pinchStrength - 0.26) / 0.42, 0, 1) * arcGate;
-      if (pinchI > 0.02 && reveal > 0.5) {
-        arcsActive = true;
-        const a = rx(P[4]);
-        const b = rx(P[8]);
-        const tick = Math.floor(now / 55);
-        const salt = hand.id * 7 + 1;
-        const main = this.buildArc(a, b, 5, geom.scale * 0.085, 0.02, tick, salt);
-        const sec = this.buildArc(a, b, 3, geom.scale * 0.17, 0.015, tick, salt + 3.3);
-        const flick = 0.8 + 0.25 * Math.sin(now * 0.031 + hand.id);
-        let slot = 0;
-        const writeArc = (pts: Pt[], weights: number[], ws: number): void => {
-          for (let k = 0; k + 1 < pts.length && slot < 8; k++) {
-            const p0 = pts[k];
-            const p1 = pts[k + 1];
-            arcSeg[slot * 4] = p0.x;
-            arcSeg[slot * 4 + 1] = p0.y;
-            arcSeg[slot * 4 + 2] = p1.x;
-            arcSeg[slot * 4 + 3] = p1.y;
-            arcW[slot] = weights[k] * ws;
-            slot++;
-          }
-        };
-        writeArc(main.pts, main.weights, pinchI * flick * reveal);
-        writeArc(sec.pts, sec.weights, 0.42 * pinchI * flick * reveal);
-      }
-
-      // pointing beam
-      const beamTarget = hand.gesture === 'POINT' ? 1 : 0;
-      st.beamI += (beamTarget - st.beamI) * (1 - Math.exp(-dtSec * (beamTarget > st.beamI ? 18 : 7)));
-      const beamI = st.beamI * reveal;
-      let beamA: [number, number] = [0, 0];
-      let beamB: [number, number] = [0, 0];
-      if (st.beamI > 0.01) {
-        const tip = rx(P[8]);
-        const mcp = rx(P[5]);
-        let dx = tip.x - mcp.x;
-        let dy = tip.y - mcp.y;
-        const dl = Math.hypot(dx, dy) || 1;
-        dx /= dl;
-        dy /= dl;
-        const sx = tip.x + dx * geom.scale * 0.015;
-        const sy = tip.y + dy * geom.scale * 0.015;
-        beamA = [sx, sy];
-        beamB = [sx + dx * geom.scale * 1.35, sy + dy * geom.scale * 1.35];
-      }
-
-      // shockwave ring
-      let ring: [number, number, number, number] = [0, 0, 0, 0];
-      const ringAge = (now - st.gestureChangedAt) / 1000;
-      if (st.gestureChangedAt > 0 && ringAge >= 0 && ringAge < 0.72) {
-        const u = ringAge / 0.72;
-        ring = [
-          geom.atmoPalmX,
-          geom.atmoPalmY,
-          geom.scale * (0.14 + u * 1.05),
-          Math.pow(1 - u, 1.7) * 1.2 * reveal,
-        ];
-      }
-
       prepared.push({
         hand,
         st,
@@ -735,11 +576,6 @@ export class HandSolidRenderer {
         reveal,
         pulse,
         glitch,
-        ring,
-        beamA,
-        beamB,
-        beamI,
-        arcsActive,
       });
     }
 
@@ -770,45 +606,8 @@ export class HandSolidRenderer {
       if (glitch > maxGlitch) maxGlitch = glitch;
       if (!this.prepareSdf(outline.points, geom)) continue;
 
-      // ---- L0: atmosphere + dust ----
-      let p = this.progAtmo;
-      gl.useProgram(p.prog);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, this.sdfTex);
-      gl.uniform2f(p.loc('uRes'), this.rw, this.rh);
-      gl.uniform2f(p.loc('uDev'), this.devX, this.devY);
-      gl.uniform2f(p.loc('uAtmoPos'), geom.ax0, geom.ay0);
-      gl.uniform2f(p.loc('uAtmoSize'), geom.abw, geom.abh);
-      gl.uniform2f(p.loc('uPalmRel'), geom.atmoPalmX, geom.atmoPalmY);
-      gl.uniform1f(p.loc('uScalePx'), geom.scale);
-      gl.uniform1f(p.loc('uTime'), time);
-      gl.uniform3f(p.loc('uAccent'), accent[0], accent[1], accent[2]);
-      gl.uniform1f(p.loc('uSeed'), st.seed);
-      gl.uniform1f(p.loc('uReveal'), Math.min(1, reveal * 1.5));
-      gl.uniform2f(p.loc('uParallax'), clamp(st.velX * 0.08, -70, 70), clamp(st.velY * 0.08, -70, 70));
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-
-      // ---- L1: backshell ghost ----
-      p = this.progBack;
-      gl.useProgram(p.prog);
-      gl.uniform1i(p.loc('uSd'), 0);
-      gl.uniform2f(p.loc('uRes'), this.rw, this.rh);
-      gl.uniform2f(p.loc('uDev'), this.devX, this.devY);
-      gl.uniform2f(p.loc('uRectPos'), geom.x0, geom.y0);
-      gl.uniform2f(p.loc('uRectSize'), geom.bw, geom.bh);
-      gl.uniform1f(p.loc('uScalePx'), geom.scale);
-      gl.uniform1f(p.loc('uMaskScale'), MASK_SCALE);
-      gl.uniform1f(p.loc('uTime'), time);
-      gl.uniform3f(p.loc('uAccent'), accent[0], accent[1], accent[2]);
-      gl.uniform1f(p.loc('uSeed'), st.seed);
-      gl.uniform1f(p.loc('uReveal'), reveal);
-      gl.uniform1f(p.loc('uGlitch'), glitch);
-      gl.uniform2f(p.loc('uVel'), clamp(st.velX / Math.max(geom.scale, 1), -4, 4), clamp(st.velY / Math.max(geom.scale, 1), -4, 4));
-      gl.uniform2f(p.loc('uPalm'), geom.palmRelX / geom.bw, geom.palmRelY / geom.bh);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-
       // ---- L3: body ----
-      p = this.progBody;
+      let p = this.progBody;
       gl.useProgram(p.prog);
       gl.uniform1i(p.loc('uSd'), 0);
       gl.uniform2f(p.loc('uRes'), this.rw, this.rh);
@@ -846,15 +645,6 @@ export class HandSolidRenderer {
       gl.uniform4fv(p.loc('uBones[0]'), st.bones);
       gl.uniform1fv(p.loc('uBoneW[0]'), st.boneW);
       gl.uniform1i(p.loc('uBoneCount'), st.boneCount);
-      gl.uniform2fv(p.loc('uTips[0]'), st.tipPos);
-      gl.uniform1fv(p.loc('uTipGlow[0]'), st.tipGlow);
-      gl.uniform4fv(p.loc('uArcSeg[0]'), st.arcSeg);
-      gl.uniform1fv(p.loc('uArcW[0]'), st.arcW);
-      gl.uniform2f(p.loc('uBeamA'), pr.beamA[0], pr.beamA[1]);
-      gl.uniform2f(p.loc('uBeamB'), pr.beamB[0], pr.beamB[1]);
-      gl.uniform1f(p.loc('uBeamI'), pr.beamI);
-      gl.uniform3f(p.loc('uRing'), pr.ring[0], pr.ring[1], pr.ring[2]);
-      gl.uniform1f(p.loc('uRingI'), pr.ring[3]);
       gl.drawArrays(gl.TRIANGLES, 0, 3);
 
       // collect particle instances
@@ -872,76 +662,18 @@ export class HandSolidRenderer {
     if (instCount > 0) this.drawParticles(instCount);
 
     // -----------------------------------------------------------------------
-    // 2. Post chain
+    // 2. Lens / grade pass
     // -----------------------------------------------------------------------
-    this.postProcess(maxGlitch);
+    this.present(maxGlitch);
   }
 
   // -------------------------------------------------------------------------
-  // Post-processing
+  // Presentation
   // -------------------------------------------------------------------------
 
-  private postProcess(maxGlitch: number): void {
+  private present(maxGlitch: number): void {
     const gl = this.gl;
-    const time = this.time;
     gl.disable(gl.BLEND);
-    gl.bindVertexArray(this.fsVao);
-
-    const down = (dst: RT, src: RT, threshold: number): void => {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-      gl.viewport(0, 0, dst.w, dst.h);
-      const p = this.progDown;
-      gl.useProgram(p.prog);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, src.tex);
-      gl.uniform1i(p.loc('uTex'), 0);
-      gl.uniform2f(p.loc('uStep'), 0.5 / dst.w, 0.5 / dst.h);
-      gl.uniform1f(p.loc('uThreshold'), threshold);
-      gl.uniform1f(p.loc('uKnee'), POST.knee);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    };
-
-    down(this.rtHalf!, this.rtScene!, POST.threshold);
-    down(this.rtQuarter!, this.rtHalf!, -1);
-    down(this.rtEighth!, this.rtQuarter!, -1);
-    down(this.rtSixteenth!, this.rtEighth!, -1);
-
-    gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE);
-    const up = (dst: RT, src: RT): void => {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-      gl.viewport(0, 0, dst.w, dst.h);
-      const p = this.progUp;
-      gl.useProgram(p.prog);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, src.tex);
-      gl.uniform1i(p.loc('uTex'), 0);
-      gl.uniform2f(p.loc('uTexel'), 1 / src.w, 1 / src.h);
-      gl.uniform1f(p.loc('uRadius'), 1.0);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    };
-    up(this.rtEighth!, this.rtSixteenth!);
-    up(this.rtQuarter!, this.rtEighth!);
-    up(this.rtHalf!, this.rtQuarter!);
-
-    gl.disable(gl.BLEND);
-    const streak = (dst: RT, src: RT, spread: number, atten: number): void => {
-      gl.bindFramebuffer(gl.FRAMEBUFFER, dst.fbo);
-      gl.viewport(0, 0, dst.w, dst.h);
-      const p = this.progStreak;
-      gl.useProgram(p.prog);
-      gl.activeTexture(gl.TEXTURE0);
-      gl.bindTexture(gl.TEXTURE_2D, src.tex);
-      gl.uniform1i(p.loc('uTex'), 0);
-      gl.uniform2f(p.loc('uTexel'), 1 / src.w, 1 / src.h);
-      gl.uniform1f(p.loc('uSpread'), spread);
-      gl.uniform1f(p.loc('uAtten'), atten);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-    };
-    streak(this.rtStreakA!, this.rtQuarter!, 5.0, 0.8);
-    streak(this.rtStreakB!, this.rtStreakA!, 10.0, 0.84);
-
-    // composite to the default framebuffer
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.viewport(0, 0, this.rw, this.rh);
     const pc = this.progComposite;
@@ -949,23 +681,14 @@ export class HandSolidRenderer {
     gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, this.rtScene!.tex);
     gl.uniform1i(pc.loc('uScene'), 0);
-    gl.activeTexture(gl.TEXTURE1);
-    gl.bindTexture(gl.TEXTURE_2D, this.rtHalf!.tex);
-    gl.uniform1i(pc.loc('uBloom'), 1);
-    gl.activeTexture(gl.TEXTURE2);
-    gl.bindTexture(gl.TEXTURE_2D, this.rtStreakB!.tex);
-    gl.uniform1i(pc.loc('uStreak'), 2);
     gl.uniform2f(pc.loc('uRes'), this.rw, this.rh);
-    gl.uniform1f(pc.loc('uTime'), time);
+    gl.uniform1f(pc.loc('uTime'), this.time);
     gl.uniform1f(pc.loc('uCA'), POST.ca);
-    gl.uniform1f(pc.loc('uBloomI'), POST.bloom);
-    gl.uniform1f(pc.loc('uStreakI'), POST.streak);
     gl.uniform1f(pc.loc('uVignette'), POST.vignette);
     gl.uniform1f(pc.loc('uGrain'), POST.grain);
     gl.uniform1f(pc.loc('uExposure'), POST.exposure);
     gl.uniform1f(pc.loc('uGlitch'), maxGlitch);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    gl.activeTexture(gl.TEXTURE0);
   }
 
   private drawParticles(count: number): void {
@@ -985,7 +708,7 @@ export class HandSolidRenderer {
   // Geometry / SDF
   // -------------------------------------------------------------------------
 
-  private computeGeometry(outline: HandOutlineResult, hand: TrackedHand, W: number, H: number): Geom | null {
+  private computeGeometry(outline: HandOutlineResult): Geom | null {
     const { points, scale } = outline;
     let minX = Infinity;
     let minY = Infinity;
@@ -1012,8 +735,6 @@ export class HandSolidRenderer {
     const abw = Math.ceil(maxX + atmoMargin) - ax0;
     const abh = Math.ceil(maxY + atmoMargin) - ay0;
 
-    const palmX = hand.palmCenter.x * W;
-    const palmY = hand.palmCenter.y * H;
     return {
       x0,
       y0,
@@ -1025,10 +746,6 @@ export class HandSolidRenderer {
       ay0,
       abw,
       abh,
-      palmRelX: palmX - x0,
-      palmRelY: palmY - y0,
-      atmoPalmX: palmX - ax0,
-      atmoPalmY: palmY - ay0,
       scale,
     };
   }
@@ -1102,7 +819,6 @@ export class HandSolidRenderer {
         gesture: hand.gesture,
         gestureChangedAt: -1e9,
         pulse: 0,
-        beamI: 0,
         prevX: 0,
         prevY: 0,
         hasPrev: false,
@@ -1119,44 +835,10 @@ export class HandSolidRenderer {
         bones: new Float32Array(24 * 4),
         boneW: new Float32Array(24),
         boneCount: 0,
-        tipPos: new Float32Array(5 * 2),
-        tipGlow: new Float32Array(5),
-        arcSeg: new Float32Array(8 * 4),
-        arcW: new Float32Array(8),
       };
       this.states.set(hand.id, st);
     }
     return st;
-  }
-
-  /** Jagged lightning polyline between `a` and `b`, jittered deterministically per tick. */
-  private buildArc(
-    a: Pt,
-    b: Pt,
-    segs: number,
-    jitter: number,
-    inset: number,
-    tick: number,
-    salt: number
-  ): { pts: Pt[]; weights: number[] } {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy) || 1;
-    const nx = -dy / len;
-    const ny = dx / len;
-    const pts: Pt[] = [];
-    const weights: number[] = [];
-    for (let k = 0; k <= segs; k++) {
-      const t = inset + (1 - inset * 2) * (k / segs);
-      let off = 0;
-      if (k > 0 && k < segs) {
-        const r = hashN(tick * 17.31 + k * 5.7 + salt * 3.3) * 2 - 1;
-        off = r * jitter * Math.sin(Math.PI * (k / segs));
-      }
-      pts.push({ x: a.x + dx * t + nx * off, y: a.y + dy * t + ny * off });
-      if (k < segs) weights.push(0.75 + hashN(tick * 7.7 + k * 3.1 + salt) * 0.45);
-    }
-    return { pts, weights };
   }
 
   // -------------------------------------------------------------------------
@@ -1183,26 +865,10 @@ export class HandSolidRenderer {
 
   private disposeTargets(): void {
     const gl = this.gl;
-    const list = [
-      this.rtScene,
-      this.rtHalf,
-      this.rtQuarter,
-      this.rtEighth,
-      this.rtSixteenth,
-      this.rtStreakA,
-      this.rtStreakB,
-    ];
-    for (const rt of list) {
-      if (!rt) continue;
-      gl.deleteFramebuffer(rt.fbo);
-      gl.deleteTexture(rt.tex);
+    if (this.rtScene) {
+      gl.deleteFramebuffer(this.rtScene.fbo);
+      gl.deleteTexture(this.rtScene.tex);
     }
     this.rtScene = null;
-    this.rtHalf = null;
-    this.rtQuarter = null;
-    this.rtEighth = null;
-    this.rtSixteenth = null;
-    this.rtStreakA = null;
-    this.rtStreakB = null;
   }
 }
