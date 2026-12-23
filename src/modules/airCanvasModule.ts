@@ -166,6 +166,20 @@ export class AirCanvasModule implements ExperimentModule {
     toolbar.appendChild(actRow);
 
     stage.appendChild(toolbar);
+
+    // Compact-screen toolbar toggle (hidden on desktop via CSS)
+    const toolbarToggle = document.createElement('button');
+    toolbarToggle.type = 'button';
+    toolbarToggle.className = 'canvas-toolbar-toggle';
+    toolbarToggle.setAttribute('data-hud-control', 'true');
+    toolbarToggle.textContent = '画板工具';
+    toolbarToggle.addEventListener('click', () => {
+      const open = stage.classList.toggle('toolbar-open');
+      toolbarToggle.classList.toggle('active', open);
+      soundSynth.playTick(700, 0.04, 0.04);
+    });
+    stage.appendChild(toolbarToggle);
+
     container.appendChild(stage);
     this.resize(this.width, this.height);
   }

@@ -347,10 +347,12 @@ export class HandSolidRenderer {
     this.width = W;
     this.height = H;
 
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    // Phones / small viewports: cap the internal resolution to keep the HDR hand pass fluid.
+    const compact = W <= 900 || Math.min(W, H) < 600;
+    const dpr = Math.min(window.devicePixelRatio || 1, compact ? 1.5 : 2);
     let rw = Math.max(2, Math.round(W * dpr));
     let rh = Math.max(2, Math.round(H * dpr));
-    const maxDim = 2400;
+    const maxDim = compact ? 1600 : 2400;
     const k = Math.min(1, maxDim / Math.max(rw, rh));
     if (k < 1) {
       rw = Math.max(2, Math.round(rw * k));

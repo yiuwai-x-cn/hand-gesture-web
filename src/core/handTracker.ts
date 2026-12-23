@@ -116,7 +116,8 @@ export function buildSimulatedLandmarks(
   aspect = 0.7
 ): Vec3[] {
   const dir = flipX ? -1 : 1;
-  const S = 0.26; // normalized hand length (fraction of viewport height)
+  // Wide-but-short (phone landscape) viewports get a slightly larger synthetic hand so it stays readable.
+  const S = 0.26 * (aspect < 0.8 ? 1.35 : 1);
   const cfg = poseConfig(pose);
   const p: V3[] = CANONICAL_JOINTS.map((j) => [j[0], j[1], j[2]]);
 
@@ -259,6 +260,7 @@ export class HandTracker {
   private boundPointerMove: (e: PointerEvent) => void;
   private boundPointerDown: (e: PointerEvent) => void;
   private boundPointerUp: (e: PointerEvent) => void;
+  private boundPointerCancel: () => void;
   private boundKeyDown: (e: KeyboardEvent) => void;
   private boundKeyUp: (e: KeyboardEvent) => void;
   private boundContextMenu: (e: MouseEvent) => void;
@@ -268,6 +270,11 @@ export class HandTracker {
     this.callbacks = callbacks;
 
     this.boundPointerMove = (e) => {
+      if (e.pointerType === 'touch') {
+        // Touching / sliding on HUD controls should not drag the simulated hand along.
+        const touchTarget = e.target as HTMLElement | null;
+        if (touchTarget && touchTarget.closest('[data-hud-control="true"]')) return;
+      }
       const w = window.innerWidth || 1;
       const h = window.innerHeight || 1;
       this.simPointer = {
@@ -290,6 +297,12 @@ export class HandTracker {
     this.boundPointerUp = (e) => {
       if (e.button === 0) this.simMouseDown = false;
       if (e.button === 2) this.simRightDown = false;
+    };
+
+    // Touch gestures are frequently interrupted by the browser (notification shade, edge swipe, etc.).
+    this.boundPointerCancel = () => {
+      this.simMouseDown = false;
+      this.simRightDown = false;
     };
 
     this.boundContextMenu = (e) => {
@@ -333,6 +346,7 @@ export class HandTracker {
     window.addEventListener('pointermove', this.boundPointerMove);
     window.addEventListener('pointerdown', this.boundPointerDown);
     window.addEventListener('pointerup', this.boundPointerUp);
+    window.addEventListener('pointercancel', this.boundPointerCancel);
     window.addEventListener('keydown', this.boundKeyDown);
     window.addEventListener('keyup', this.boundKeyUp);
     window.addEventListener('contextmenu', this.boundContextMenu);
@@ -399,7 +413,13 @@ export class HandTracker {
     this.simActive = true;
     this.classifier.reset();
     this.callbacks.onSourceChange?.('simulator');
-    this.setStatus('ready', '虚拟手势模拟器已就绪（移动鼠标控制，左键捏合，F/空格握拳，V剪刀手，2双手机模式）');
+    const coarse = typeof window.matchMedia === 'function' && window.matchMedia('(pointer: coarse)').matches;
+    this.setStatus(
+      'ready',
+      coarse
+        ? '虚拟手势模拟已就绪（触摸拖动移动手掌，按住捏合；点击顶部按钮可开启摄像头）'
+        : '虚拟手势模拟器已就绪（移动鼠标控制，左键捏合，F/空格握拳，V剪刀手，2双手机模式）'
+    );
   }
 
   private ensureModelLoaded(): Promise<HandLandmarker> {
@@ -446,21 +466,40 @@ export class HandTracker {
 
   public async startCamera(): Promise<boolean> {
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      this.setStatus('error', '当前浏览器环境不支持摄像头 API，已保留模拟模式。');
+      const message =
+        typeof window.isSecureContext === 'boolean' && !window.isSecureContext
+          ? '手机浏览器需通过 HTTPS（或 localhost）访问才能启用摄像头，已保留模拟模式。'
+          : '当前浏览器环境不支持摄像头 API，已保留模拟模式。';
+      this.setStatus('error', message);
       return false;
     }
 
     // Only `ideal` constraints — a `min` frameRate throws OverconstrainedError on cameras capped below it.
+    // Some mobile browsers still reject the richer set, so retry once with a minimal front-camera request.
+    const requestStream = async (): Promise<MediaStream> => {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: {
+            width: { ideal: 640 },
+            height: { ideal: 360 },
+            frameRate: { ideal: 60 },
+            facingMode: 'user',
+          },
+          audio: false,
+        });
+      } catch (err) {
+        const name = err instanceof Error ? err.name : '';
+        if (name === 'OverconstrainedError' || name === 'TypeError' || name === 'NotSupportedError') {
+          return navigator.mediaDevices.getUserMedia({
+            video: { facingMode: 'user' },
+            audio: false,
+          });
+        }
+        throw err;
+      }
+    };
     // Ask for permission and finish model loading in parallel (the model is usually prewarmed already).
-    const streamPromise = navigator.mediaDevices.getUserMedia({
-      video: {
-        width: { ideal: 640 },
-        height: { ideal: 360 },
-        frameRate: { ideal: 60 },
-        facingMode: 'user',
-      },
-      audio: false,
-    });
+    const streamPromise = requestStream();
     try {
       this.setStatus('loading', '正在请求摄像头权限...');
       let timer = 0;
@@ -617,6 +656,7 @@ export class HandTracker {
     window.removeEventListener('pointermove', this.boundPointerMove);
     window.removeEventListener('pointerdown', this.boundPointerDown);
     window.removeEventListener('pointerup', this.boundPointerUp);
+    window.removeEventListener('pointercancel', this.boundPointerCancel);
     window.removeEventListener('keydown', this.boundKeyDown);
     window.removeEventListener('keyup', this.boundKeyUp);
     window.removeEventListener('contextmenu', this.boundContextMenu);

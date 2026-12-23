@@ -128,6 +128,10 @@ export class ParticleFieldModule implements ExperimentModule {
   private scene: THREE.Scene | null = null;
   private camera: THREE.PerspectiveCamera | null = null;
   private points: THREE.Points | null = null;
+  private pointMat: THREE.PointsMaterial | null = null;
+  private halfW = 9.5;
+  private halfH = 5.35;
+  private maxScale = 2.15;
   private coreMesh: THREE.LineSegments | null = null;
   private fieldHalo: THREE.Mesh | null = null;
   private glowTex: THREE.CanvasTexture | null = null;
@@ -197,6 +201,7 @@ export class ParticleFieldModule implements ExperimentModule {
     const points = new THREE.Points(geom, mat);
     scene.add(points);
     this.points = points;
+    this.pointMat = mat;
 
     // Inner holographic wireframe core
     const ico = new THREE.IcosahedronGeometry(1.15, 1);
@@ -287,8 +292,8 @@ export class ParticleFieldModule implements ExperimentModule {
 
     if (primary) {
       handActive = true;
-      hx = (primary.palmCenter.x - 0.5) * 10.5;
-      hy = -(primary.palmCenter.y - 0.5) * 6.8;
+      hx = (primary.palmCenter.x - 0.5) * (this.halfW * 1.1);
+      hy = -(primary.palmCenter.y - 0.5) * (this.halfH * 1.27);
       hz = 0;
       isFist = primary.gesture === 'FIST';
       isPinch = primary.isPinching;
@@ -331,7 +336,7 @@ export class ParticleFieldModule implements ExperimentModule {
 
     // Two-hand pinch/span zoom
     if (frame.hands.length >= 2 && frame.dualHandDistance !== null) {
-      this.targetScale = Math.max(0.45, Math.min(2.15, frame.dualHandDistance * 3.2));
+      this.targetScale = Math.max(0.45, Math.min(this.maxScale, frame.dualHandDistance * 3.2));
       this.fieldStateLabel = 'DUAL-HAND SCALE';
     } else {
       this.targetScale += (1.0 - this.targetScale) * dt * 0.45;
@@ -431,8 +436,20 @@ export class ParticleFieldModule implements ExperimentModule {
     if (!this.renderer || !this.camera) return;
     const w = Math.max(1, width);
     const h = Math.max(1, height);
-    this.camera.aspect = w / h;
+    const aspect = w / h;
+    this.camera.aspect = aspect;
+    const tanHalf = Math.tan((this.camera.fov * Math.PI) / 360);
+    // Portrait / narrow screens: pull the camera back so the whole formation stays in view.
+    const fitZ = 5.6 / Math.max(0.22, tanHalf * aspect);
+    const z = Math.max(10.5, Math.min(26, fitZ));
+    this.camera.position.z = z;
     this.camera.updateProjectionMatrix();
+    this.halfH = tanHalf * z;
+    this.halfW = this.halfH * aspect;
+    this.maxScale = aspect < 0.8 ? 1.15 : 2.15;
+    if (this.pointMat) {
+      this.pointMat.size = 0.19 * Math.max(1, z / 10.5);
+    }
     this.renderer.setSize(w, h);
   }
 
@@ -457,6 +474,7 @@ export class ParticleFieldModule implements ExperimentModule {
     this.scene = null;
     this.camera = null;
     this.points = null;
+    this.pointMat = null;
     this.coreMesh = null;
     this.fieldHalo = null;
     this.glowTex = null;

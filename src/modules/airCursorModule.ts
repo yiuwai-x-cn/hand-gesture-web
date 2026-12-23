@@ -65,6 +65,10 @@ export class AirCursorModule implements ExperimentModule {
 
   private width = 1280;
   private height = 720;
+  private compact = false;
+  private fourCol = false;
+  private topBound = 74;
+  private layoutReady = false;
   private cards: FloatingCard[] = [];
   private sliders: SliderControl[] = [];
   private pads: PadControl[] = [];
@@ -100,13 +104,11 @@ export class AirCursorModule implements ExperimentModule {
     this.fxCanvas = fxCanvas;
     this.fxCtx = fxCanvas.getContext('2d');
 
-    // Compute balanced starting layout (leaving left 300px clear for telemetry drawer)
-    const safeLeft = Math.min(315, Math.max(24, this.width * 0.25));
-    const usableW = Math.max(540, this.width - safeLeft - 36);
-    const col1 = safeLeft + Math.max(12, usableW * 0.06);
-    const col2 = safeLeft + Math.max(305, usableW * 0.52);
-    const row1 = 96;
-    const row2 = Math.min(this.height - 235, 362);
+    // Balanced starting layout is computed in relayoutCards() once cards exist.
+    const col1 = 0;
+    const col2 = 0;
+    const row1 = 0;
+    const row2 = 0;
 
     // Card 1: Core Reactor Sliders
     const reactorCard = this.createCard('reactor', 'REACTOR // TUNER', 'PINCH SLIDERS', col1, row1);
@@ -202,6 +204,92 @@ export class AirCursorModule implements ExperimentModule {
     container.appendChild(stage);
     this.resize(this.width, this.height);
     this.pushLog('SYS', '隔空操控台已上线，捏合滑块或面板即可操控');
+  }
+
+  private getTopInset(): number {
+    const raw = getComputedStyle(document.documentElement).getPropertyValue('--hud-top-offset');
+    const parsed = parseFloat(raw);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+    return this.compact ? 132 : 68;
+  }
+
+  /**
+   * Places the four holographic cards for the current viewport:
+   * - desktop: original two-column layout with the left telemetry gutter
+   * - phone portrait: compact 2x2 grid
+   * - phone landscape: single row of four cards
+   */
+  private relayoutCards(reset: boolean): void {
+    if (this.cards.length === 0) return;
+    const compact = this.width <= 860;
+    const fourCol = compact && this.width >= 700 && this.height <= 520;
+    const gap = 8;
+    const positions: Record<string, { x: number; y: number }> = {};
+    let cardW = 264;
+    let topBound = 74;
+
+    if (compact) {
+      const margin = 8;
+      const top = this.getTopInset() + 6;
+      topBound = top;
+      if (fourCol) {
+        cardW = Math.floor((this.width - margin * 2 - gap * 3) / 4);
+        this.cards.forEach((c, i) => {
+          positions[c.id] = { x: margin + i * (cardW + gap), y: top };
+        });
+      } else {
+        cardW = Math.floor((this.width - margin * 2 - gap) / 2);
+        for (const c of this.cards) c.el.style.width = `${cardW}px`;
+        const hOf = (id: string): number => {
+          const c = this.cards.find((x) => x.id === id);
+          return c ? c.el.offsetHeight || c.height : 150;
+        };
+        const row2Y = top + Math.max(hOf('reactor'), hOf('scope')) + gap;
+        positions.reactor = { x: margin, y: top };
+        positions.scope = { x: margin + cardW + gap, y: top };
+        positions.matrix = { x: margin, y: row2Y };
+        positions.logs = { x: margin + cardW + gap, y: row2Y };
+      }
+    } else {
+      const safeLeft = Math.min(315, Math.max(24, this.width * 0.25));
+      const usableW = Math.max(540, this.width - safeLeft - 36);
+      const col1 = safeLeft + Math.max(12, usableW * 0.06);
+      const col2 = safeLeft + Math.max(305, usableW * 0.52);
+      const row1 = 96;
+      const row2 = Math.min(this.height - 235, 362);
+      positions.reactor = { x: col1, y: row1 };
+      positions.scope = { x: col2, y: row1 };
+      positions.matrix = { x: col1, y: row2 };
+      positions.logs = { x: col2, y: row2 };
+    }
+
+    this.compact = compact;
+    this.fourCol = fourCol;
+    this.topBound = topBound;
+
+    for (const c of this.cards) {
+      c.el.style.width = `${cardW}px`;
+      c.width = cardW;
+      const h = c.el.offsetHeight;
+      if (h > 0) c.height = h;
+      const p = positions[c.id] ?? { x: 8, y: topBound };
+      const atHome = Math.abs(c.x - c.homeX) < 2 && Math.abs(c.y - c.homeY) < 2;
+      c.homeX = p.x;
+      c.homeY = p.y;
+      if (reset || atHome) {
+        c.x = p.x;
+        c.y = p.y;
+        c.vx = 0;
+        c.vy = 0;
+      } else {
+        const marginX = compact ? 8 : 16;
+        const bottomMargin = compact ? 12 : 56;
+        c.x = Math.max(marginX, Math.min(Math.max(marginX, this.width - c.width - marginX), c.x));
+        c.y = Math.max(topBound, Math.min(Math.max(topBound, this.height - c.height - bottomMargin), c.y));
+      }
+      c.el.style.transform = `translate3d(${c.x.toFixed(1)}px, ${c.y.toFixed(1)}px, 0)`;
+    }
+    this.layoutReady = true;
   }
 
   private createCard(
@@ -466,10 +554,10 @@ export class AirCursorModule implements ExperimentModule {
         card.vx *= damping;
         card.vy *= damping;
 
-        const minX = 16;
-        const maxX = Math.max(minX, this.width - card.width - 16);
-        const minY = 74;
-        const maxY = Math.max(minY, this.height - card.height - 56);
+        const minX = this.compact ? 8 : 16;
+        const maxX = Math.max(minX, this.width - card.width - minX);
+        const minY = this.topBound;
+        const maxY = Math.max(minY, this.height - card.height - (this.compact ? 12 : 56));
 
         if (card.x < minX) {
           card.x = minX;
@@ -574,6 +662,10 @@ export class AirCursorModule implements ExperimentModule {
       this.fxCanvas.height = Math.round(this.height * dpr);
       this.fxCtx.setTransform(dpr, 0, 0, dpr, 0, 0);
     }
+    const nextCompact = this.width <= 860;
+    const nextFour = nextCompact && this.width >= 700 && this.height <= 520;
+    const modeChanged = this.layoutReady && (nextCompact !== this.compact || nextFour !== this.fourCol);
+    this.relayoutCards(!this.layoutReady || modeChanged);
   }
 
   public unmount(): void {

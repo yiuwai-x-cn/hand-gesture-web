@@ -57,6 +57,23 @@ class KineticLabApp {
   private lastUiSync = 0;
   private rafId = 0;
   private lastAirTabSwitch = 0;
+  private compactMode = false;
+  private resizeRaf = 0;
+  private lastW = 0;
+  private lastH = 0;
+
+  private scheduleResize = (): void => {
+    if (this.resizeRaf) return;
+    this.resizeRaf = requestAnimationFrame(() => {
+      this.resizeRaf = 0;
+      this.handleResize();
+    });
+  };
+
+  private onOrientationChange = (): void => {
+    this.scheduleResize();
+    window.setTimeout(() => this.scheduleResize(), 280);
+  };
 
   constructor() {
     this.skeleton = new SkeletonRenderer(this.skeletonCanvas);
@@ -68,9 +85,8 @@ class KineticLabApp {
       onSourceChange: (source) => {
         const isCam = source === 'camera';
         this.btnCamera.classList.toggle('camera-active', isCam);
-        this.btnCameraText.textContent = isCam ? '切换模拟模式' : '启动摄像头';
         this.simHintBar.classList.toggle('hidden', isCam);
-        this.syncDualButtonLabel();
+        this.syncButtonLabels();
         this.syncCameraViewClass();
       },
     });
@@ -83,8 +99,16 @@ class KineticLabApp {
 
     this.initTabs();
     this.bindControls();
+    this.compactMode = window.matchMedia('(max-width: 860px)').matches;
+    if (this.compactMode) {
+      this.telemetryPanel.classList.add('collapsed');
+      this.btnHudToggle.classList.remove('active');
+    }
+    this.syncButtonLabels();
     this.handleResize();
-    window.addEventListener('resize', () => this.handleResize());
+    window.addEventListener('resize', this.scheduleResize);
+    window.addEventListener('orientationchange', this.onOrientationChange);
+    window.visualViewport?.addEventListener('resize', this.scheduleResize);
     const topbar = document.querySelector('.hud-topbar');
     if (topbar && typeof ResizeObserver !== 'undefined') {
       new ResizeObserver(() => this.syncHudTopOffset()).observe(topbar);
@@ -120,11 +144,11 @@ class KineticLabApp {
         soundSynth.playPinchRelease();
       } else {
         this.btnCamera.disabled = true;
-        this.btnCameraText.textContent = '连接摄像头...';
+        this.btnCameraText.textContent = this.compactMode ? '连接中...' : '连接摄像头...';
         const ok = await this.tracker.startCamera();
         this.btnCamera.disabled = false;
         if (!ok) {
-          this.btnCameraText.textContent = '启动摄像头';
+          this.syncButtonLabels();
         } else {
           soundSynth.playModeSwitch();
         }
@@ -150,12 +174,7 @@ class KineticLabApp {
       const order: CameraViewMode[] = ['pip', 'ar', 'hidden'];
       const nextIdx = (order.indexOf(this.camViewMode) + 1) % order.length;
       this.camViewMode = order[nextIdx];
-      const labels: Record<CameraViewMode, string> = {
-        pip: '视图: 画中画',
-        ar: '视图: AR背景',
-        hidden: '视图: 隐藏',
-      };
-      this.btnCamView.textContent = labels[this.camViewMode];
+      this.syncCameraViewLabel();
       this.syncCameraViewClass();
       soundSynth.playTick(680, 0.04, 0.04);
     });
@@ -163,14 +182,14 @@ class KineticLabApp {
     this.btnSkeleton.addEventListener('click', () => {
       this.skeleton.enabled = !this.skeleton.enabled;
       this.btnSkeleton.classList.toggle('active', this.skeleton.enabled);
-      this.btnSkeleton.textContent = this.skeleton.enabled ? '骨骼: 开' : '骨骼: 关';
+      this.syncSkeletonLabel();
       soundSynth.playTick(720, 0.04, 0.04);
     });
 
     this.btnSound.addEventListener('click', () => {
       const on = soundSynth.toggle();
       this.btnSound.classList.toggle('active', on);
-      this.btnSound.textContent = on ? '音效: 开' : '音效: 关';
+      this.syncSoundLabel();
     });
 
     this.btnHudToggle.addEventListener('click', () => {
@@ -181,15 +200,63 @@ class KineticLabApp {
     this.btnHudToggle.classList.add('active');
   }
 
+  private syncButtonLabels(): void {
+    this.syncCameraButtonLabel();
+    this.syncDualButtonLabel();
+    this.syncCameraViewLabel();
+    this.syncSkeletonLabel();
+    this.syncSoundLabel();
+  }
+
+  private syncCameraButtonLabel(): void {
+    const isCam = this.tracker.getSource() === 'camera';
+    this.btnCameraText.textContent = isCam
+      ? this.compactMode
+        ? '模拟'
+        : '切换模拟模式'
+      : this.compactMode
+        ? '摄像头'
+        : '启动摄像头';
+  }
+
+  private syncCameraViewLabel(): void {
+    const labels: Record<CameraViewMode, string> = this.compactMode
+      ? { pip: '画中画', ar: 'AR背景', hidden: '隐藏' }
+      : { pip: '视图: 画中画', ar: '视图: AR背景', hidden: '视图: 隐藏' };
+    this.btnCamView.textContent = labels[this.camViewMode];
+  }
+
+  private syncSkeletonLabel(): void {
+    const on = this.skeleton.enabled;
+    this.btnSkeleton.textContent = this.compactMode ? (on ? '骨骼开' : '骨骼关') : on ? '骨骼: 开' : '骨骼: 关';
+  }
+
+  private syncSoundLabel(): void {
+    const on = soundSynth.isEnabled();
+    this.btnSound.textContent = this.compactMode ? (on ? '音效开' : '音效关') : on ? '音效: 开' : '音效: 关';
+  }
+
   private syncDualButtonLabel(): void {
     if (this.tracker.getSource() === 'camera') {
       const twoHands = this.tracker.getMaxHands() === 2;
       this.btnSimDual.classList.toggle('active', twoHands);
-      this.btnSimDual.textContent = twoHands ? '追踪: 双手' : '追踪: 单手极速';
+      this.btnSimDual.textContent = this.compactMode
+        ? twoHands
+          ? '追踪: 双'
+          : '追踪: 单'
+        : twoHands
+          ? '追踪: 双手'
+          : '追踪: 单手极速';
     } else {
       const dual = this.tracker.isDualSimEnabled();
       this.btnSimDual.classList.toggle('active', dual);
-      this.btnSimDual.textContent = dual ? '双手模拟: 开' : '双手模拟';
+      this.btnSimDual.textContent = this.compactMode
+        ? dual
+          ? '双手模拟: 开'
+          : '双手模拟'
+        : dual
+          ? '双手模拟: 开'
+          : '双手模拟';
     }
   }
 
@@ -245,6 +312,16 @@ class KineticLabApp {
   private handleResize(): void {
     const w = window.innerWidth;
     const h = window.innerHeight;
+    if (w === this.lastW && h === this.lastH) return;
+    this.lastW = w;
+    this.lastH = h;
+    const compact = w <= 860;
+    if (compact !== this.compactMode) {
+      this.compactMode = compact;
+      this.telemetryPanel.classList.toggle('collapsed', compact);
+      this.btnHudToggle.classList.toggle('active', !compact);
+      this.syncButtonLabels();
+    }
     this.syncHudTopOffset();
     this.skeleton.resize(w, h);
     this.activeModule?.resize(w, h);
@@ -350,6 +427,10 @@ class KineticLabApp {
 
   public dispose(): void {
     cancelAnimationFrame(this.rafId);
+    if (this.resizeRaf) cancelAnimationFrame(this.resizeRaf);
+    window.removeEventListener('resize', this.scheduleResize);
+    window.removeEventListener('orientationchange', this.onOrientationChange);
+    window.visualViewport?.removeEventListener('resize', this.scheduleResize);
     this.activeModule?.unmount();
     this.tracker.dispose();
   }
