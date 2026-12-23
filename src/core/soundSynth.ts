@@ -119,6 +119,78 @@ class SoundSynth {
     });
   }
 
+  /** Rising whoosh + bright chord for a successful forge ignition. */
+  public playIgnite(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const whoosh = ctx.createOscillator();
+    const wg = ctx.createGain();
+    whoosh.type = 'sawtooth';
+    whoosh.frequency.setValueAtTime(110, now);
+    whoosh.frequency.exponentialRampToValueAtTime(660, now + 0.28);
+    wg.gain.setValueAtTime(0.0001, now);
+    wg.gain.linearRampToValueAtTime(0.045, now + 0.12);
+    wg.gain.exponentialRampToValueAtTime(0.0001, now + 0.42);
+    whoosh.connect(wg);
+    wg.connect(ctx.destination);
+    whoosh.start(now);
+    whoosh.stop(now + 0.45);
+    [523.25, 783.99, 1046.5, 1568].forEach((f, idx) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = now + 0.04 + idx * 0.05;
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(f, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(0.05, start + 0.015);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.55);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.58);
+    });
+  }
+
+  /** Two-tone warning chirp when the core approaches critical mass. */
+  public playAlarm(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    [0, 0.17].forEach((offset) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      const start = now + offset;
+      osc.type = 'square';
+      osc.frequency.setValueAtTime(880, start);
+      gain.gain.setValueAtTime(0.0001, start);
+      gain.gain.linearRampToValueAtTime(0.022, start + 0.008);
+      gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.11);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(start);
+      osc.stop(start + 0.13);
+    });
+  }
+
+  /** Low descending growl for an overcharge meltdown. */
+  public playMeltdown(): void {
+    const ctx = this.ensureContext();
+    if (!ctx) return;
+    const now = ctx.currentTime;
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    osc.type = 'sawtooth';
+    osc.frequency.setValueAtTime(240, now);
+    osc.frequency.exponentialRampToValueAtTime(52, now + 0.5);
+    gain.gain.setValueAtTime(0.06, now);
+    gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.55);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(now);
+    osc.stop(now + 0.58);
+  }
+
   public playPulse(): void {
     const ctx = this.ensureContext();
     if (!ctx) return;
