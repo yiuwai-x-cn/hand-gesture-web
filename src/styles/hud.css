@@ -864,7 +864,12 @@ body {
 }
 
 .air-pad {
-  padding: 10px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  padding: 8px 6px;
   border-radius: 6px;
   text-align: center;
   background: rgba(3, 11, 22, 0.72);
@@ -873,6 +878,13 @@ body {
   font-size: 10.5px;
   color: #b7d8ee;
   transition: all 0.14s ease;
+}
+
+.air-pad-sub {
+  font-size: 8.5px;
+  letter-spacing: 0.06em;
+  color: var(--text-dim);
+  line-height: 1.1;
 }
 
 .air-pad.hovered {
@@ -886,6 +898,29 @@ body {
   background: rgba(0, 255, 157, 0.18);
   color: var(--emerald);
   box-shadow: 0 0 18px rgba(0, 255, 157, 0.3);
+}
+
+.air-pad.on .air-pad-sub {
+  color: var(--emerald);
+}
+
+.air-pad[data-pad='overdrive'].on {
+  border-color: #ff3366;
+  background: rgba(255, 51, 102, 0.18);
+  color: #ff6b8b;
+  box-shadow: 0 0 18px rgba(255, 51, 102, 0.35);
+}
+
+.air-pad[data-pad='overdrive'].on .air-pad-sub {
+  color: #ff6b8b;
+}
+
+.air-pad.cooling {
+  opacity: 0.55;
+}
+
+.air-pad.cooling .air-pad-sub {
+  color: var(--amber, #ffb800);
 }
 
 .air-wave-svg {
@@ -952,6 +987,136 @@ body {
   margin-top: -11px;
   border-color: var(--emerald);
   box-shadow: 0 0 24px var(--emerald), inset 0 0 10px var(--emerald);
+}
+
+/* --- MOD-01 calibration mission strip & slider targets --- */
+.air-mission {
+  margin-bottom: 9px;
+}
+
+.air-mission-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  font-family: var(--font-mono);
+  font-size: 10px;
+  line-height: 1.2;
+  color: var(--text-dim);
+  white-space: nowrap;
+}
+
+.air-mission-row .m-stage {
+  color: var(--cyan);
+  letter-spacing: 0.08em;
+  font-weight: 600;
+}
+
+.air-mission-row .m-timer {
+  color: #cfe9ff;
+}
+
+.air-mission-row .m-timer.low {
+  color: #ff5b7f;
+}
+
+.air-mission-row .m-score {
+  color: #ffffff;
+  font-weight: 600;
+}
+
+.air-mission-bar {
+  position: relative;
+  height: 4px;
+  margin-top: 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.air-mission-bar .m-fill {
+  width: 0%;
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(0, 240, 255, 0.8), #00ff9d);
+  box-shadow: 0 0 10px rgba(0, 255, 157, 0.55);
+  transition: width 0.08s linear;
+}
+
+.air-mission.ready .m-fill {
+  background: linear-gradient(90deg, #00ff9d, #b6ffe4);
+}
+
+.air-mission-hint {
+  margin-top: 4px;
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  color: var(--text-dim);
+  letter-spacing: 0.02em;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.air-mission.ready .air-mission-hint {
+  color: var(--emerald);
+}
+
+.air-slider-track {
+  position: relative;
+}
+
+.air-slider-fill {
+  position: relative;
+  z-index: 1;
+}
+
+.air-slider-target {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 10%;
+  z-index: 2;
+  background: rgba(255, 184, 0, 0.32);
+  border-left: 1px solid rgba(255, 184, 0, 0.95);
+  border-right: 1px solid rgba(255, 184, 0, 0.95);
+  box-shadow: 0 0 8px rgba(255, 184, 0, 0.35);
+  pointer-events: none;
+}
+
+.air-slider-track.aligned .air-slider-target {
+  background: rgba(0, 255, 157, 0.38);
+  border-color: #6dffc4;
+  box-shadow: 0 0 10px rgba(0, 255, 157, 0.7);
+}
+
+.air-slider-row.aligned {
+  border-color: rgba(0, 255, 157, 0.55);
+  background: rgba(0, 255, 157, 0.07);
+}
+
+.air-slider-row.aligned .air-slider-meta span:last-child {
+  color: var(--emerald);
+}
+
+.air-card--reactor.aligned {
+  border-color: rgba(0, 255, 157, 0.72);
+  box-shadow: 0 0 26px rgba(0, 255, 157, 0.24), inset 0 0 22px rgba(0, 255, 157, 0.08);
+}
+
+.air-card--reactor.clearing {
+  border-color: #b6ffe4;
+  box-shadow: 0 0 44px rgba(0, 255, 157, 0.5), inset 0 0 30px rgba(0, 255, 157, 0.22);
+}
+
+.air-stage.overdrive .air-card--reactor {
+  border-color: rgba(255, 51, 102, 0.62);
+  box-shadow: 0 0 26px rgba(255, 51, 102, 0.25), inset 0 0 22px rgba(255, 51, 102, 0.07);
+}
+
+.air-cursor-el.hot {
+  box-shadow: 0 0 26px rgba(0, 240, 255, 0.85), inset 0 0 14px rgba(0, 240, 255, 0.45);
 }
 
 /* =========================================================
@@ -1354,8 +1519,31 @@ body {
   }
 
   .air-pad {
-    padding: 8px 4px;
+    padding: 6px 4px;
     font-size: 10px;
+  }
+
+  .air-pad-sub {
+    font-size: 8px;
+  }
+
+  .air-mission {
+    margin-bottom: 6px;
+  }
+
+  .air-mission-row {
+    font-size: 9px;
+    gap: 4px;
+  }
+
+  .air-mission-bar {
+    height: 3px;
+    margin-top: 4px;
+  }
+
+  .air-mission-hint {
+    font-size: 8.5px;
+    margin-top: 3px;
   }
 
   .air-wave-svg {
