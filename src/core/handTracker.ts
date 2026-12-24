@@ -362,12 +362,10 @@ export class HandTracker {
    */
   private prewarmModel(): void {
     const run = () => { void this.ensureModelLoaded().catch(() => { /* retry on demand */ }); };
-    const idle = (window as unknown as { requestIdleCallback?: (cb: () => void, opts?: { timeout: number }) => void }).requestIdleCallback;
-    if (typeof idle === 'function') {
-      idle(run, { timeout: 2000 });
-    } else {
-      window.setTimeout(run, 1200);
-    }
+    // Start on the very next task instead of waiting for first paint / an idle slot: the fetch and
+    // WASM streaming are async, and starting them immediately means the model is usually ready by
+    // the time the user reaches the camera button.
+    window.setTimeout(run, 0);
   }
 
   public getSource(): TrackerSource {
@@ -432,10 +430,19 @@ export class HandTracker {
   }
 
   private async loadModel(): Promise<HandLandmarker> {
-    // WASM runtime is bundled locally; only reach for the CDN if the local copy cannot be loaded.
-    const vision = await FilesetResolver.forVisionTasks(LOCAL_WASM_PATH)
+    // Kick off the WASM runtime and the .task download in parallel — previously the 7.8MB model
+    // only started downloading after the WASM runtime resolved, which doubled the cold start.
+    const visionPromise = FilesetResolver.forVisionTasks(LOCAL_WASM_PATH)
       .catch(() => FilesetResolver.forVisionTasks(CDN_WASM_PATH));
+    const fetchBuffer = async (url: string): Promise<Uint8Array> => {
+      const res = await fetch(url);
+      if (!res.ok) throw new Error(`model http ${res.status}`);
+      return new Uint8Array(await res.arrayBuffer());
+    };
+    const localBuffer = fetchBuffer(LOCAL_MODEL_PATH);
+    localBuffer.catch(() => { /* surfaced when awaited below */ });
 
+    const vision = await visionPromise;
     const options = {
       runningMode: 'VIDEO' as const,
       numHands: this.maxHands,
@@ -443,30 +450,30 @@ export class HandTracker {
       minHandPresenceConfidence: 0.45,
       minTrackingConfidence: 0.35,
     };
-    const create = async (modelUrl: string): Promise<{ model: HandLandmarker; delegate: 'GPU' | 'CPU' }> => {
+    const create = async (modelAssetBuffer: Uint8Array): Promise<{ model: HandLandmarker; delegate: 'GPU' | 'CPU' }> => {
       // Try GPU first, gracefully fall back to CPU delegate.
       try {
         const model = await HandLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
+          baseOptions: { modelAssetBuffer, delegate: 'GPU' },
           ...options,
         });
         return { model, delegate: 'GPU' };
       } catch {
         const model = await HandLandmarker.createFromOptions(vision, {
-          baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
+          baseOptions: { modelAssetBuffer, delegate: 'CPU' },
           ...options,
         });
         return { model, delegate: 'CPU' };
       }
     };
 
-    // Prefer the bundled .task file (no extra HEAD probe, works offline); fall back to the CDN model
-    // only when the local asset itself cannot be loaded.
+    // Prefer the bundled .task file (works offline); fall back to the CDN model only when the local
+    // asset itself cannot be loaded.
     let loaded: { model: HandLandmarker; delegate: 'GPU' | 'CPU' };
     try {
-      loaded = await create(LOCAL_MODEL_PATH);
+      loaded = await create(await localBuffer);
     } catch {
-      loaded = await create(CDN_MODEL_PATH);
+      loaded = await create(await fetchBuffer(CDN_MODEL_PATH));
     }
     this.landmarker = loaded.model;
     this.activeDelegate = loaded.delegate;
@@ -489,7 +496,7 @@ export class HandTracker {
     const requests: MediaStreamConstraints[] = [
       // Only `ideal` constraints — a `min` frameRate throws OverconstrainedError on capped cameras.
       {
-        video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 60 }, facingMode: 'user' },
+        video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 30 }, facingMode: 'user' },
         audio: false,
       },
       { video: { facingMode: 'user' }, audio: false },
@@ -520,13 +527,13 @@ export class HandTracker {
     const name = err.name || '';
     const raw = err.message || '';
     if (err.stage === 'model') {
-      return `手势识别模型加载失败（${raw || '未知错误'}）。请检查网络或刷新页面后重试，模拟模式仍可使用。`;
+      return `手势识别模型加载失败（${raw || '未知错误'}）。摄像头预览仍可用，可刷新页面重试或切换“虚拟手势模拟”。`;
     }
     if (err.stage === 'timeout') {
       return '摄像头启动超时：若浏览器权限提示仍开着，请点击“允许”；若摄像头被其他程序占用，请先关闭占用程序后重试。';
     }
     if (err.stage === 'play') {
-      return `摄像头已连接，但预览画面无法播放（${raw || name || '播放被拦截'}）。请点击页面任意位置后重新点击“启动摄像头”。`;
+      return `摄像头已连接，但预览画面无法播放（${raw || name || '播放被拦截'}）。请点击页面任意位置激活播放权限，再切换回“启动摄像头”重试。`;
     }
     if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
       if (embedded) {
@@ -590,9 +597,13 @@ export class HandTracker {
       streamTask = this.openCameraStream().catch((e: unknown) => {
         throw this.stageError('camera', e);
       });
-      const modelTask = this.ensureModelLoaded().catch((e: unknown) => {
-        throw this.stageError('model', e);
-      });
+      // Finish model loading in parallel, but never make the preview wait for it: the stream goes
+      // live as soon as permission is granted, tracking attaches a moment later when the model is
+      // ready. (Previously a slow model load blocked the camera preview for many seconds.)
+      const modelTask = this.ensureModelLoaded().then(
+        () => null as StageFail | null,
+        (e: unknown) => this.stageError('model', e)
+      );
 
       // Permission prompts can take longer than a few seconds, so never race them against a short
       // limit (that used to cancel a real approval and show a misleading "timeout"). Instead, nudge
@@ -612,7 +623,7 @@ export class HandTracker {
         }, 60000);
       });
 
-      const [stream] = await Promise.race([Promise.all([streamTask, modelTask]), timeoutTask]);
+      const stream = await Promise.race([streamTask, timeoutTask]);
       if (this.cameraAttempt !== attempt) {
         stream.getTracks().forEach((t) => t.stop());
         return false;
@@ -622,32 +633,6 @@ export class HandTracker {
       this.video.srcObject = stream;
       this.video.muted = true;
       this.video.playsInline = true;
-      try {
-        await this.video.play();
-      } catch (playErr) {
-        // iOS / Safari may reject autoplay once the tap's user activation has expired; wait for the
-        // first frame to arrive and retry once. A playback failure is not a permission failure.
-        await new Promise<void>((resolve, reject) => {
-          const video = this.video;
-          let settled = false;
-          const finish = (fn: () => void) => {
-            if (settled) return;
-            settled = true;
-            video.removeEventListener('loadedmetadata', onReady);
-            video.removeEventListener('canplay', onReady);
-            window.clearTimeout(timer);
-            fn();
-          };
-          const onReady = () => {
-            video
-              .play()
-              .then(() => finish(resolve), (e2: unknown) => finish(() => reject(this.stageError('play', e2 ?? playErr))));
-          };
-          const timer = window.setTimeout(onReady, 800);
-          video.addEventListener('loadedmetadata', onReady);
-          video.addEventListener('canplay', onReady);
-        });
-      }
 
       this.source = 'camera';
       this.lastVideoTime = -1;
@@ -657,7 +642,23 @@ export class HandTracker {
       const modeHint = this.maxHands === 1 ? '单手极速' : '双手追踪';
       const vw = this.video.videoWidth || 640;
       const vh = this.video.videoHeight || 360;
-      this.setStatus('ready', `摄像头追踪已上线（${this.activeDelegate} 加速 · ${modeHint} · ${vw}×${vh}）`);
+      // Kick off playback without awaiting it: the camera view switches in the same tick as the
+      // grant, and the first frame paints as soon as the decoder delivers it.
+      this.beginPreviewPlayback(attempt);
+      const liveMessage = `摄像头追踪已上线（${this.activeDelegate} 加速 · ${modeHint} · ${vw}×${vh}）`;
+      if (this.landmarker) {
+        this.setStatus('ready', liveMessage);
+      } else {
+        this.setStatus('loading', `摄像头已开启（${vw}×${vh}）· 手势模型准备中…`);
+        void modelTask.then((modelErr) => {
+          if (this.cameraAttempt !== attempt || this.source !== 'camera' || this.status !== 'loading') return;
+          if (modelErr) {
+            this.setStatus('error', this.describeCameraError(modelErr, embedded, secure));
+          } else {
+            this.setStatus('ready', `摄像头追踪已上线（${this.activeDelegate} 加速 · ${modeHint} · ${vw}×${vh}）`);
+          }
+        });
+      }
       return true;
     } catch (rawErr) {
       // If permission resolves after we already failed (timeout / model error), stop that late
@@ -675,6 +676,35 @@ export class HandTracker {
       window.clearTimeout(hintTimer);
       window.clearTimeout(timeoutTimer);
     }
+  }
+
+  /**
+   * Starts <video> playback without blocking camera startup. Safari can reject autoplay once the
+   * original tap's user activation has expired, so wait for metadata / canplay and retry once.
+   */
+  private beginPreviewPlayback(attempt: number): void {
+    const video = this.video;
+    const report = (err: unknown) => {
+      if (this.cameraAttempt !== attempt || this.source !== 'camera') return;
+      this.setStatus('error', this.describeCameraError(this.stageError('play', err), false, true));
+    };
+    video.play().catch((firstErr: unknown) => {
+      let retried = false;
+      const cleanup = () => {
+        video.removeEventListener('loadedmetadata', retry);
+        video.removeEventListener('canplay', retry);
+        window.clearTimeout(timer);
+      };
+      const retry = () => {
+        if (retried) return;
+        retried = true;
+        cleanup();
+        video.play().catch((secondErr: unknown) => report(secondErr ?? firstErr));
+      };
+      const timer = window.setTimeout(retry, 800);
+      video.addEventListener('loadedmetadata', retry);
+      video.addEventListener('canplay', retry);
+    });
   }
 
   public stopCameraStream(): void {
