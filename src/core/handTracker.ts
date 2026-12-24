@@ -13,6 +13,7 @@ const CDN_MODEL_PATH =
   'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
 
 type SimPose = 'OPEN_PALM' | 'PINCH' | 'FIST' | 'POINT' | 'VICTORY' | 'THUMB_UP';
+type StageFail = Error & { stage?: 'camera' | 'model' | 'timeout' | 'play' };
 
 export interface TrackerCallbacks {
   onStatusChange?: (status: TrackerStatus, message: string) => void;
@@ -236,6 +237,7 @@ export class HandTracker {
   /** Single in-flight loader so prewarm and startCamera never load the model twice. */
   private modelPromise: Promise<HandLandmarker> | null = null;
   private stream: MediaStream | null = null;
+  private cameraAttempt = 0;
   private classifier = new GestureClassifier();
   private callbacks: TrackerCallbacks;
 
@@ -430,15 +432,9 @@ export class HandTracker {
   }
 
   private async loadModel(): Promise<HandLandmarker> {
-    // WASM init and model probing are independent — start both at once instead of waiting serially.
-    // Local files ship with the app; fall back to CDN only if the local assets are missing.
-    const visionPromise = FilesetResolver.forVisionTasks(LOCAL_WASM_PATH)
+    // WASM runtime is bundled locally; only reach for the CDN if the local copy cannot be loaded.
+    const vision = await FilesetResolver.forVisionTasks(LOCAL_WASM_PATH)
       .catch(() => FilesetResolver.forVisionTasks(CDN_WASM_PATH));
-    const modelUrlPromise = fetch(LOCAL_MODEL_PATH, { method: 'HEAD' })
-      .then(res => (res.ok ? LOCAL_MODEL_PATH : CDN_MODEL_PATH))
-      .catch(() => CDN_MODEL_PATH);
-
-    const [vision, modelUrl] = await Promise.all([visionPromise, modelUrlPromise]);
 
     const options = {
       runningMode: 'VIDEO' as const,
@@ -447,77 +443,211 @@ export class HandTracker {
       minHandPresenceConfidence: 0.45,
       minTrackingConfidence: 0.35,
     };
-    // Try GPU first, gracefully fall back to CPU delegate.
+    const create = async (modelUrl: string): Promise<{ model: HandLandmarker; delegate: 'GPU' | 'CPU' }> => {
+      // Try GPU first, gracefully fall back to CPU delegate.
+      try {
+        const model = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
+          ...options,
+        });
+        return { model, delegate: 'GPU' };
+      } catch {
+        const model = await HandLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
+          ...options,
+        });
+        return { model, delegate: 'CPU' };
+      }
+    };
+
+    // Prefer the bundled .task file (no extra HEAD probe, works offline); fall back to the CDN model
+    // only when the local asset itself cannot be loaded.
+    let loaded: { model: HandLandmarker; delegate: 'GPU' | 'CPU' };
     try {
-      this.landmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: modelUrl, delegate: 'GPU' },
-        ...options,
-      });
-      this.activeDelegate = 'GPU';
+      loaded = await create(LOCAL_MODEL_PATH);
     } catch {
-      this.landmarker = await HandLandmarker.createFromOptions(vision, {
-        baseOptions: { modelAssetPath: modelUrl, delegate: 'CPU' },
-        ...options,
-      });
-      this.activeDelegate = 'CPU';
+      loaded = await create(CDN_MODEL_PATH);
     }
-    return this.landmarker;
+    this.landmarker = loaded.model;
+    this.activeDelegate = loaded.delegate;
+    return loaded.model;
+  }
+
+  private stageError(stage: NonNullable<StageFail['stage']>, err: unknown): StageFail {
+    const e = new Error(err instanceof Error ? err.message : String(err)) as StageFail;
+    e.name = err instanceof Error ? err.name : 'Error';
+    e.stage = stage;
+    return e;
+  }
+
+  /**
+   * Requests a camera stream, relaxing constraints step by step. Only permission / busy / security
+   * failures stop the retries — those are not fixed by asking for a different resolution or a
+   * different facingMode (which used to leave external-only webcams stuck on NotFoundError).
+   */
+  private async openCameraStream(): Promise<MediaStream> {
+    const requests: MediaStreamConstraints[] = [
+      // Only `ideal` constraints — a `min` frameRate throws OverconstrainedError on capped cameras.
+      {
+        video: { width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 60 }, facingMode: 'user' },
+        audio: false,
+      },
+      { video: { facingMode: 'user' }, audio: false },
+      { video: true, audio: false },
+    ];
+    let lastErr: unknown = new Error('未检测到可用的摄像头设备');
+    for (const constraints of requests) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (err) {
+        lastErr = err;
+        const name = err instanceof Error ? err.name : '';
+        if (
+          name === 'NotAllowedError' ||
+          name === 'PermissionDeniedError' ||
+          name === 'SecurityError' ||
+          name === 'NotReadableError' ||
+          name === 'TrackStartError'
+        ) {
+          throw err;
+        }
+      }
+    }
+    throw lastErr;
+  }
+
+  private describeCameraError(err: StageFail, embedded: boolean, secure: boolean): string {
+    const name = err.name || '';
+    const raw = err.message || '';
+    if (err.stage === 'model') {
+      return `手势识别模型加载失败（${raw || '未知错误'}）。请检查网络或刷新页面后重试，模拟模式仍可使用。`;
+    }
+    if (err.stage === 'timeout') {
+      return '摄像头启动超时：若浏览器权限提示仍开着，请点击“允许”；若摄像头被其他程序占用，请先关闭占用程序后重试。';
+    }
+    if (err.stage === 'play') {
+      return `摄像头已连接，但预览画面无法播放（${raw || name || '播放被拦截'}）。请点击页面任意位置后重新点击“启动摄像头”。`;
+    }
+    if (name === 'NotAllowedError' || name === 'PermissionDeniedError') {
+      if (embedded) {
+        return '摄像头权限被浏览器拦截：当前页面在嵌入式预览窗口中，无法访问摄像头。请在新标签页或独立浏览器中打开本页后重试。';
+      }
+      if (!secure) {
+        return `摄像头需要 HTTPS 或 localhost 安全连接（当前 ${location.protocol}//${location.host}），请改用 https 或本机地址访问。`;
+      }
+      return '摄像头权限被拒绝：请点击地址栏左侧的摄像头/锁形图标，将其改为“允许”，然后重新点击“启动摄像头”。';
+    }
+    if (name === 'NotFoundError' || name === 'DevicesNotFoundError') {
+      return '未检测到摄像头设备：请确认摄像头已连接，且系统隐私设置允许浏览器访问摄像头。';
+    }
+    if (name === 'NotReadableError' || name === 'TrackStartError') {
+      return '摄像头无法启动：可能被其他应用占用（会议、相机、录屏等）或被系统禁用，请关闭占用程序后重试。';
+    }
+    if (name === 'SecurityError') {
+      return embedded
+        ? '嵌入式预览窗口禁止访问摄像头，请在新标签页或独立浏览器中打开本页后重试。'
+        : '浏览器安全策略阻止了摄像头访问，请确认使用 HTTPS 或 localhost 访问。';
+    }
+    if (name === 'OverconstrainedError' || name === 'ConstraintNotSatisfiedError') {
+      return '摄像头不支持所需的视频规格，请更换摄像头后重试。';
+    }
+    if (name === 'AbortError') {
+      return '摄像头启动被中断，请重新点击“启动摄像头”。';
+    }
+    return `摄像头启动失败：${raw || name || '未知错误'}${name ? `（${name}）` : ''}`;
   }
 
   public async startCamera(): Promise<boolean> {
+    const secure = typeof window.isSecureContext === 'boolean' ? window.isSecureContext : true;
+    const embedded = (() => {
+      try {
+        return window.self !== window.top;
+      } catch {
+        return true;
+      }
+    })();
+
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      const message =
-        typeof window.isSecureContext === 'boolean' && !window.isSecureContext
-          ? '手机浏览器需通过 HTTPS（或 localhost）访问才能启用摄像头，已保留模拟模式。'
-          : '当前浏览器环境不支持摄像头 API，已保留模拟模式。';
+      const message = !secure
+        ? `摄像头需要通过 HTTPS 或 localhost 访问（当前 ${location.protocol}//${location.host} 不是安全上下文），已保留模拟模式。`
+        : '当前浏览器环境不支持摄像头接口（mediaDevices 不可用），请更换或升级浏览器，已保留模拟模式。';
       this.setStatus('error', message);
       return false;
     }
 
-    // Only `ideal` constraints — a `min` frameRate throws OverconstrainedError on cameras capped below it.
-    // Some mobile browsers still reject the richer set, so retry once with a minimal front-camera request.
-    const requestStream = async (): Promise<MediaStream> => {
-      try {
-        return await navigator.mediaDevices.getUserMedia({
-          video: {
-            width: { ideal: 640 },
-            height: { ideal: 360 },
-            frameRate: { ideal: 60 },
-            facingMode: 'user',
-          },
-          audio: false,
-        });
-      } catch (err) {
-        const name = err instanceof Error ? err.name : '';
-        if (name === 'OverconstrainedError' || name === 'TypeError' || name === 'NotSupportedError') {
-          return navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'user' },
-            audio: false,
-          });
-        }
-        throw err;
-      }
-    };
-    // Ask for permission and finish model loading in parallel (the model is usually prewarmed already).
-    const streamPromise = requestStream();
+    const attempt = ++this.cameraAttempt;
+    this.setStatus(
+      'loading',
+      embedded
+        ? '正在请求摄像头权限（若浏览器无响应，请在独立标签页打开本页）…'
+        : '正在请求摄像头权限，请在弹出的提示中点击“允许”…'
+    );
+
+    let hintTimer = 0;
+    let timeoutTimer = 0;
+    let streamTask: Promise<MediaStream> | null = null;
     try {
-      this.setStatus('loading', '正在请求摄像头权限...');
-      let timer = 0;
-      const timeout = new Promise<never>((_, reject) => {
-        timer = window.setTimeout(() => reject(new Error('摄像头请求超时，请检查权限或设备是否被占用。')), 12000);
+      streamTask = this.openCameraStream().catch((e: unknown) => {
+        throw this.stageError('camera', e);
       });
-      let stream: MediaStream;
-      try {
-        [stream] = await Promise.race([
-          Promise.all([streamPromise, this.ensureModelLoaded()]),
-          timeout,
-        ]);
-      } finally {
-        window.clearTimeout(timer);
+      const modelTask = this.ensureModelLoaded().catch((e: unknown) => {
+        throw this.stageError('model', e);
+      });
+
+      // Permission prompts can take longer than a few seconds, so never race them against a short
+      // limit (that used to cancel a real approval and show a misleading "timeout"). Instead, nudge
+      // the user while waiting and only give up after a generous safety limit.
+      hintTimer = window.setTimeout(() => {
+        if (this.cameraAttempt !== attempt || this.status !== 'loading') return;
+        this.setStatus(
+          'loading',
+          embedded
+            ? '当前页面在嵌入式预览窗口中，浏览器可能拦截摄像头：请在新标签页或独立浏览器中打开后重试…'
+            : '还未收到权限结果？请点击地址栏左侧的摄像头/锁形图标改为“允许”，或查看浏览器是否有被遮挡的权限提示…'
+        );
+      }, 3500);
+      const timeoutTask = new Promise<never>((_, reject) => {
+        timeoutTimer = window.setTimeout(() => {
+          reject(this.stageError('timeout', new Error('timeout')));
+        }, 60000);
+      });
+
+      const [stream] = await Promise.race([Promise.all([streamTask, modelTask]), timeoutTask]);
+      if (this.cameraAttempt !== attempt) {
+        stream.getTracks().forEach((t) => t.stop());
+        return false;
       }
+
       this.stream = stream;
       this.video.srcObject = stream;
-      await this.video.play();
+      this.video.muted = true;
+      this.video.playsInline = true;
+      try {
+        await this.video.play();
+      } catch (playErr) {
+        // iOS / Safari may reject autoplay once the tap's user activation has expired; wait for the
+        // first frame to arrive and retry once. A playback failure is not a permission failure.
+        await new Promise<void>((resolve, reject) => {
+          const video = this.video;
+          let settled = false;
+          const finish = (fn: () => void) => {
+            if (settled) return;
+            settled = true;
+            video.removeEventListener('loadedmetadata', onReady);
+            video.removeEventListener('canplay', onReady);
+            window.clearTimeout(timer);
+            fn();
+          };
+          const onReady = () => {
+            video
+              .play()
+              .then(() => finish(resolve), (e2: unknown) => finish(() => reject(this.stageError('play', e2 ?? playErr))));
+          };
+          const timer = window.setTimeout(onReady, 800);
+          video.addEventListener('loadedmetadata', onReady);
+          video.addEventListener('canplay', onReady);
+        });
+      }
 
       this.source = 'camera';
       this.lastVideoTime = -1;
@@ -525,26 +655,25 @@ export class HandTracker {
       this.classifier.reset();
       this.callbacks.onSourceChange?.('camera');
       const modeHint = this.maxHands === 1 ? '单手极速' : '双手追踪';
-      this.setStatus(
-        'ready',
-        `摄像头追踪已上线（${this.activeDelegate} 加速 · ${modeHint} · 640×360 低延迟）`
-      );
+      const vw = this.video.videoWidth || 640;
+      const vh = this.video.videoHeight || 360;
+      this.setStatus('ready', `摄像头追踪已上线（${this.activeDelegate} 加速 · ${modeHint} · ${vw}×${vh}）`);
       return true;
-    } catch (err) {
-      // If permission resolves after we already failed (timeout / model error),
-      // stop that late stream so the camera LED doesn't stay on with no consumer.
-      void streamPromise.then(s => s.getTracks().forEach(t => t.stop())).catch(() => {});
-      this.stopCameraStream();
-      const message =
-        err instanceof Error
-          ? err.name === 'NotAllowedError'
-            ? '摄像头权限被拒绝，可切换至“虚拟手势模拟”继续体验。'
-            : err.name === 'NotFoundError'
-              ? '未检测到可用摄像头设备，已保持“虚拟手势模拟”模式。'
-              : `摄像头启动失败：${err.message}`
-          : '摄像头初始化失败。';
-      this.setStatus('error', message);
+    } catch (rawErr) {
+      // If permission resolves after we already failed (timeout / model error), stop that late
+      // stream so the camera LED doesn't stay on with no consumer.
+      void (streamTask ?? Promise.reject(new Error('no-stream'))).then(
+        (s) => s.getTracks().forEach((t) => t.stop()),
+        () => undefined
+      );
+      if (this.cameraAttempt === attempt) {
+        this.stopCameraStream();
+        this.setStatus('error', this.describeCameraError(rawErr as StageFail, embedded, secure));
+      }
       return false;
+    } finally {
+      window.clearTimeout(hintTimer);
+      window.clearTimeout(timeoutTimer);
     }
   }
 
